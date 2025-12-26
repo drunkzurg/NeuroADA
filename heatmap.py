@@ -8,6 +8,12 @@ import pandas as pd  # read csv and groupby
 import matplotlib.pyplot as plt  # plotting
 from scipy.spatial.distance import pdist  # pairwise distances on rows
 from scipy.cluster.hierarchy import linkage, optimal_leaf_ordering, leaves_list  # clustering + olo
+from scipy.ndimage import gaussian_filter1d  # gaussian smoothing across time
+
+# smoothing settings (no args)
+SMOOTH = True  # enable gaussian smoothing across time bins
+BIN_MS = 50    # each bin is 50 ms
+SIGMA_MS = 50 # gaussian sigma ~100 ms (common range: 50–100 ms)
 
 
 def load_df(csv_path: Path) -> pd.DataFrame:
@@ -23,22 +29,28 @@ def load_df(csv_path: Path) -> pd.DataFrame:
 	return pd.read_csv(csv_path, header=None, names=cols)
 
 
-def compute_extinction_means(df: pd.DataFrame) -> tuple[np.ndarray, list[str]]:
+def smooth_matrix(data: np.ndarray, sigma_bins: float) -> np.ndarray:
+	# smooth along time (axis=1) with gaussian kernel
+	return gaussian_filter1d(data, sigma=sigma_bins, axis=1, mode="nearest")
+
+
+def compute_extinction_plus_minus(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, list[str]]:
 	# select extinction trials 50–150
 	ext = df[(df["trial_num"] >= 50) & (df["trial_num"] <= 150)]
 
-	# average bins per unique (rat_id, unit_id)
+	# average bins per unique (rat_id, unit_id) separately for ds+ and ds-
 	bin_cols = [f"bin_{i+1}" for i in range(100)]
-	grp = ext.groupby(["rat_id", "unit_id"]) [bin_cols].mean()
+	plus_grp = ext[ext["trial_type"] == 1].groupby(["rat_id", "unit_id"]) [bin_cols].mean()
+	minus_grp = ext[ext["trial_type"] == 0].groupby(["rat_id", "unit_id"]) [bin_cols].mean()
 
-	# sort rows by average activity across all time bins (descending)
-	row_mean = grp.mean(axis=1)
-	grp = grp.loc[row_mean.sort_values(ascending=False).index]
+	# union of indices to align both matrices
+	union_idx = sorted(set(plus_grp.index) | set(minus_grp.index))
 
-	# labels for y-axis as ratid_unitid (combined across rats)
-	labels = [f"{r}_{u}" for r, u in grp.index]
+	plus_aligned = plus_grp.reindex(union_idx).fillna(0.0)
+	minus_aligned = minus_grp.reindex(union_idx).fillna(0.0)
 
-	return grp.to_numpy(), labels
+	labels = [f"{r}_{u}" for r, u in union_idx]
+	return plus_aligned.to_numpy(), minus_aligned.to_numpy(), labels
 
 
 def sort_by_mean(data: np.ndarray) -> np.ndarray:
@@ -57,14 +69,108 @@ def sort_by_olo(data: np.ndarray) -> np.ndarray:
 	return leaves_list(Z_opt)
 
 
-def plot_heatmap(data: np.ndarray, labels: list[str], out_path: Path, title_prefix: str):
-	n_units = data.shape[0]
+def sort_by_molo_avg(data: np.ndarray) -> np.ndarray:
+	# modular leaf ordering by average merge distance (correlation distance)
+	n = data.shape[0]
+	if n <= 1:
+		return np.arange(n)
+	D = pdist(data, metric="correlation")
+	Z = linkage(D, method="average")
+
+	# children lookup: for node k>=n, children are Z[k-n, 0], Z[k-n, 1]
+	def children(k: int):
+		a, b = Z[k - n, 0], Z[k - n, 1]
+		return int(a), int(b)
+
+	# average distance for subtree and leaf order via recursion
+	def visit(node: int):
+		if node < n:
+			return 0.0, [node], []
+		left, right = children(node)
+		avg_l, leaves_l, dists_l = visit(left)
+		avg_r, leaves_r, dists_r = visit(right)
+		d_self = float(Z[node - n, 2])
+		dists = dists_l + dists_r + [d_self]
+		avg_sub = float(np.mean(dists))
+		if avg_l <= avg_r:
+			leaves = leaves_l + leaves_r
+		else:
+			leaves = leaves_r + leaves_l
+		return avg_sub, leaves, dists
+
+	root = 2 * n - 2
+	_, order, _ = visit(root)
+	return np.array(order, dtype=int)
+
+
+def sort_by_diagonal_sa(data: np.ndarray, start_order: np.ndarray | None = None) -> np.ndarray:
+	# simulated annealing to maximize diagonal cohesiveness using gaussian weights over positions
+	n = data.shape[0]
+	if n <= 1:
+		return np.arange(n)
+	# correlation similarity between rows
+	S = np.corrcoef(data)
+	S = np.nan_to_num(S, nan=0.0)
+
+	# gaussian diagonal weight matrix W[i,j] with sigma proportional to n
+	i = np.arange(n)
+	j = i[:, None]
+	sigma = max(1.0, n / 6.0)
+	W = np.exp(-((i - j) ** 2) / (2.0 * sigma * sigma))
+
+	def score(order: np.ndarray) -> float:
+		M = S[order][:, order]
+		return float(np.sum(W * M))
+
+	# initialize order
+	if start_order is None:
+		order = np.arange(n)
+	else:
+		order = np.array(start_order, dtype=int)
+
+	best_order = order.copy()
+	current_score = score(order)
+	best_score = current_score
+
+	# annealing hyperparameters scaled to n
+	max_iter = int(min(4000, 30 * n))
+	T = 1.0
+	cooling = 0.995
+
+	rng = np.random.default_rng()
+	for _ in range(max_iter):
+		a, b = rng.integers(0, n, size=2)
+		if a == b:
+			continue
+		new_order = order.copy()
+		new_order[a], new_order[b] = new_order[b], new_order[a]
+		new_score = score(new_order)
+		delta = new_score - current_score
+		if delta > 0 or rng.random() < np.exp(delta / T):
+			order = new_order
+			current_score = new_score
+			if current_score > best_score:
+				best_score = current_score
+				best_order = order.copy()
+		T *= cooling
+
+	return best_order
+
+
+def sort_by_peak_time(data: np.ndarray) -> np.ndarray:
+	# sort rows by time bin of maximum response (ascending)
+	peaks = np.argmax(data, axis=1)
+	return np.argsort(peaks)
+
+
+def plot_pair_heatmap(data_plus: np.ndarray, data_minus: np.ndarray, labels: list[str], out_path: Path, title_prefix: str):
+	n_units = data_plus.shape[0]
 	time_axis = np.linspace(-1, 4, 100)
 
-	fig, ax = plt.subplots(1, 1, figsize=(6, 4), constrained_layout=True)
+	fig, axes = plt.subplots(2, 1, figsize=(6, 8), constrained_layout=True)
 
-	im = ax.imshow(
-		data,
+	im1 = axes[0].imshow(
+		data_plus,
 		aspect="auto",
 		interpolation="nearest",
 		cmap="jet",
@@ -73,16 +179,33 @@ def plot_heatmap(data: np.ndarray, labels: list[str], out_path: Path, title_pref
 		extent=[time_axis[0], time_axis[-1], 1, n_units],
 		origin="lower",
 	)
-	ax.set_title(f"{title_prefix} extinction")
-	ax.set_xlabel("time (s) from cue onset")
-	ax.set_ylabel("neurons (sorted)")
-	ax.axvline(0, color="k")
-	ax.axvline(3, color="k")
-	fig.colorbar(im, ax=ax)
+	axes[0].set_title(f"{title_prefix} ds+")
+	axes[0].set_ylabel("neurons (sorted)")
+	axes[0].axvline(0, color="k", linewidth=0.6)
+	axes[0].axvline(3, color="k", linewidth=0.6)
+	fig.colorbar(im1, ax=axes[0])
 
-	# y-axis tick labels (ratid_unitid). make extremely small
-	ax.set_yticks(np.arange(1, n_units + 1))
-	ax.set_yticklabels(labels, fontsize=4)
+	im2 = axes[1].imshow(
+		data_minus,
+		aspect="auto",
+		interpolation="nearest",
+		cmap="jet",
+		vmin=-3,
+		vmax=3,
+		extent=[time_axis[0], time_axis[-1], 1, n_units],
+		origin="lower",
+	)
+	axes[1].set_title(f"{title_prefix} ds-")
+	axes[1].set_xlabel("time (s) from cue onset")
+	axes[1].set_ylabel("neurons (sorted)")
+	axes[1].axvline(0, color="k", linewidth=0.6)
+	axes[1].axvline(3, color="k", linewidth=0.6)
+	fig.colorbar(im2, ax=axes[1])
+
+	# tiny y-axis labels
+	for ax in axes:
+		ax.set_yticks(np.arange(1, n_units + 1))
+		ax.set_yticklabels(labels, fontsize=4)
 
 	fig.savefig(out_path, dpi=200)
 	print("total units:", n_units)
@@ -92,23 +215,55 @@ def plot_heatmap(data: np.ndarray, labels: list[str], out_path: Path, title_pref
 def main():
 	csv_path = Path(sys.argv[1])
 	df = load_df(csv_path)
-	data, labels = compute_extinction_means(df)
+	data_plus, data_minus, labels = compute_extinction_plus_minus(df)
+
+	# optional gaussian smoothing across time
+	if SMOOTH:
+		sigma_bins = SIGMA_MS / BIN_MS
+		data_plus = smooth_matrix(data_plus, sigma_bins)
+		data_minus = smooth_matrix(data_minus, sigma_bins)
 	stem = csv_path.with_suffix("").stem
 	out_dir = csv_path.parent
 
 	# mean-based sort
-	order_mean = sort_by_mean(data)
-	data_mean = data[order_mean, :]
+	order_mean = sort_by_mean(data_plus)
+	plus_mean = data_plus[order_mean, :]
+	minus_mean = data_minus[order_mean, :]
 	labels_mean = [labels[i] for i in order_mean]
 	out_mean = out_dir / f"{stem}_extinction_heatmap_mean.png"
-	plot_heatmap(data_mean, labels_mean, out_mean, title_prefix=f"{csv_path.name} mean-sorted")
+	plot_pair_heatmap(plus_mean, minus_mean, labels_mean, out_mean, title_prefix=f"{csv_path.name} mean-sorted")
 
 	# olo-based sort
-	order_olo = sort_by_olo(data)
-	data_olo = data[order_olo, :]
+	order_olo = sort_by_olo(data_plus)
+	plus_olo = data_plus[order_olo, :]
+	minus_olo = data_minus[order_olo, :]
 	labels_olo = [labels[i] for i in order_olo]
 	out_olo = out_dir / f"{stem}_extinction_heatmap_olo.png"
-	plot_heatmap(data_olo, labels_olo, out_olo, title_prefix=f"{csv_path.name} olo-sorted")
+	plot_pair_heatmap(plus_olo, minus_olo, labels_olo, out_olo, title_prefix=f"{csv_path.name} olo-sorted")
+
+	# molo_avg-based sort
+	order_mavg = sort_by_molo_avg(data_plus)
+	plus_mavg = data_plus[order_mavg, :]
+	minus_mavg = data_minus[order_mavg, :]
+	labels_mavg = [labels[i] for i in order_mavg]
+	out_mavg = out_dir / f"{stem}_extinction_heatmap_moloavg.png"
+	plot_pair_heatmap(plus_mavg, minus_mavg, labels_mavg, out_mavg, title_prefix=f"{csv_path.name} molo-avg-sorted")
+
+	# diagonal cohesiveness via simulated annealing (initialize from olo)
+	order_diag = sort_by_diagonal_sa(data_plus, start_order=order_olo)
+	plus_diag = data_plus[order_diag, :]
+	minus_diag = data_minus[order_diag, :]
+	labels_diag = [labels[i] for i in order_diag]
+	out_diag = out_dir / f"{stem}_extinction_heatmap_diagsa.png"
+	plot_pair_heatmap(plus_diag, minus_diag, labels_diag, out_diag, title_prefix=f"{csv_path.name} diagonal-sa")
+
+	# peak-time sort
+	order_peak = sort_by_peak_time(data_plus)
+	plus_peak = data_plus[order_peak, :]
+	minus_peak = data_minus[order_peak, :]
+	labels_peak = [labels[i] for i in order_peak]
+	out_peak = out_dir / f"{stem}_extinction_heatmap_peak.png"
+	plot_pair_heatmap(plus_peak, minus_peak, labels_peak, out_peak, title_prefix=f"{csv_path.name} peak-sorted")
 
 
 if __name__ == "__main__":
