@@ -1,0 +1,2 @@
+dataset,best_unit,mean_cv_auc_of_best,cv_auc_std,full_accuracy,full_precision,full_recall,n_selected_bins
+control,10,0.4972222222222221,0.030904967246446074,0.7133333333333334,0.7193675889328063,0.7583333333333333,92
