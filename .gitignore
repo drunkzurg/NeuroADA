@@ -1,5 +1,4 @@
 legacy/
 
-# Ignore temp and doc files
 *.tmp
 ~$*.docx
