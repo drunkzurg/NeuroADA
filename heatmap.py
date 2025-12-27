@@ -13,7 +13,7 @@ from scipy.ndimage import gaussian_filter1d  # gaussian smoothing across time
 # smoothing settings (no args)
 SMOOTH = True  # enable gaussian smoothing across time bins
 BIN_MS = 50    # each bin is 50 ms
-SIGMA_MS = 50 # gaussian sigma ~100 ms (common range: 50–100 ms)
+SIGMA_MS = 100 # gaussian sigma ~100 ms (common range: 50–100 ms)
 
 
 def load_df(csv_path: Path) -> pd.DataFrame:
