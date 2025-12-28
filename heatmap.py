@@ -73,7 +73,13 @@ def compute_extinction_plus_minus(df: pd.DataFrame) -> tuple[np.ndarray, np.ndar
 
 
 def sort_by_mean(data: np.ndarray) -> np.ndarray:
-	# sort rows by mean activity (descending)
+	# # sort rows by mean activity in 0..4 s (descending)
+	# bin_sec = BIN_MS / 1000.0
+	# start_idx = int((3.0 - (-1.0)) / bin_sec)  # 0 s -> index 20
+	# end_idx = int((4 - (-1.0)) / bin_sec)    # 4 s -> index 90
+	# end_idx = min(end_idx, data.shape[1] - 1)
+	# window = data[:, start_idx : end_idx + 1]
+	# return np.argsort(-window.mean(axis=1))
 	return np.argsort(-data.mean(axis=1))
 
 
@@ -200,8 +206,9 @@ def plot_pair_heatmap(data_plus: np.ndarray, data_minus: np.ndarray, labels: lis
 	)
 	axes[0].set_title(f"{title_prefix} ds+")
 	axes[0].set_ylabel("cells")
-	axes[0].axvline(0, color="k", linewidth=0.6)
-	axes[0].axvline(3, color="k", linewidth=0.6)
+	axes[0].axvline(0, color="white", linewidth=0.6)
+	axes[0].axvline(3, color="white", linewidth=0.6) 
+	axes[0].axvline(3.5, color="white", linewidth=0.6)
 	fig.colorbar(im1, ax=axes[0])
 
 	im2 = axes[1].imshow(
@@ -217,8 +224,9 @@ def plot_pair_heatmap(data_plus: np.ndarray, data_minus: np.ndarray, labels: lis
 	axes[1].set_title(f"{title_prefix} ds-")
 	axes[1].set_xlabel("time (s) from cue onset")
 	axes[1].set_ylabel("cells")
-	axes[1].axvline(0, color="k", linewidth=0.6)
-	axes[1].axvline(3, color="k", linewidth=0.6)
+	axes[1].axvline(0, color="white", linewidth=0.6)
+	axes[1].axvline(3, color="white", linewidth=0.6)
+	axes[1].axvline(3.5, color="white", linewidth=0.6)
 	fig.colorbar(im2, ax=axes[1])
 
 	# tiny y-axis labels
