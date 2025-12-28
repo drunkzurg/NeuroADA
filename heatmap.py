@@ -14,12 +14,11 @@ from scipy.ndimage import gaussian_filter1d, uniform_filter1d  # time smoothing
 # 0 = none, 1 = gaussian, 2 = sliding-window average
 SMOOTH = 1
 BIN_MS = 50          # each bin is 50 ms
-GAUSS_SIGMA_MS = 100 # gaussian sigma (typical: 50–100 ms)
+GAUSS_SIGMA_MS = 83 # gaussian sigma (typical: 50–100 ms)
 SW_WIDTH_MS = 200    # sliding window width (e.g., 200 ms)
 SW_STEP_MS = 50      # step size (50 ms bins -> effectively step=1 bin)
 
-# trial selection
-FIRST_BLOCK_ONLY = True  # if true, use the first 1–150 block per (rat_id, unit_id, trial_type)
+# trial selection: each 1–150 block per rat is a distinct cell (ignore unit_id)
 
 
 def load_df(csv_path: Path) -> pd.DataFrame:
@@ -47,29 +46,29 @@ def smooth_sliding(data: np.ndarray, win_bins: int) -> np.ndarray:
 
 
 def compute_extinction_plus_minus(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, list[str]]:
-	# pick first 1–150 block per (rat_id, unit_id, trial_type) if enabled
-	if FIRST_BLOCK_ONLY:
-		df_in = df.sort_index().drop_duplicates(
-			subset=["rat_id", "unit_id", "trial_num", "trial_type"], keep="first"
-		)
-	else:
-		df_in = df
+	# assign a cell_id per rat: every time trial_num == 1, start a new cell block (1–150)
+	df_in = df.sort_index().copy()
+	df_in["cell_id"] = 0
+	for rat, grp in df_in.groupby("rat_id"):
+		idx = grp.index
+		starts = (grp["trial_num"] == 1).astype(int)
+		cell_id = starts.cumsum()
+		df_in.loc[idx, "cell_id"] = cell_id
 
-	# select extinction trials 50–150
+	# extinction window 50–150
 	ext = df_in[(df_in["trial_num"] >= 50) & (df_in["trial_num"] <= 150)]
 
-	# average bins per unique (rat_id, unit_id) separately for ds+ and ds-
+	# average bins per (rat_id, cell_id) separately for ds+ and ds-
 	bin_cols = [f"bin_{i+1}" for i in range(100)]
-	plus_grp = ext[ext["trial_type"] == 1].groupby(["rat_id", "unit_id"]) [bin_cols].mean()
-	minus_grp = ext[ext["trial_type"] == 0].groupby(["rat_id", "unit_id"]) [bin_cols].mean()
+	plus_grp = ext[ext["trial_type"] == 1].groupby(["rat_id", "cell_id"]) [bin_cols].mean()
+	minus_grp = ext[ext["trial_type"] == 0].groupby(["rat_id", "cell_id"]) [bin_cols].mean()
 
-	# union of indices to align both matrices
+	# align both matrices on the union of (rat_id, cell_id)
 	union_idx = sorted(set(plus_grp.index) | set(minus_grp.index))
-
 	plus_aligned = plus_grp.reindex(union_idx).fillna(0.0)
 	minus_aligned = minus_grp.reindex(union_idx).fillna(0.0)
 
-	labels = [f"{r}_{u}" for r, u in union_idx]
+	labels = [f"{r}_{c}" for r, c in union_idx]
 	return plus_aligned.to_numpy(), minus_aligned.to_numpy(), labels
 
 
