@@ -1,5 +1,6 @@
-# run: python responsiveCells.py path\to\file.csv
+# run: python cellResponsiveness.py path\to\file.csv
 # saves: path\to\file_responsive.png
+# for combined DS+: python cellResponsiveness.py path\to\str.csv path\to\con.csv
 
 import sys  # read arg
 from pathlib import Path  # paths
@@ -123,8 +124,8 @@ def plot_responsive(csv_path: Path):
 	axes[1].axvline(3.5, color="k", lw=0.3)
 	axes[1].legend()
  
- 	# label vertical lines at 0 and 3 along the bottom of lower panel
-	for xval in (0, 3):
+	# bottom-only numeric labels at -1, 0, 1, 2, 3 (axis hidden)
+	for xval in (-1, 0, 1, 2, 3):
 		axes[0].text(
 			xval,
 			-0.03,
@@ -162,9 +163,91 @@ def plot_responsive(csv_path: Path):
 	print("saved:", out_png)
 
 
+def plot_combined_dsplus(csv_path_a: Path, csv_path_b: Path):
+	# load both datasets
+	df_a = load_df(csv_path_a)
+	df_b = load_df(csv_path_b)
+	Xp_a, Xm_a, labels_a = build_cells_matrix(df_a)
+	Xp_b, Xm_b, labels_b = build_cells_matrix(df_b)
+	centers_a, act_p_a, _, inh_p_a, _ = percent_curves(Xp_a, Xm_a)
+	centers_b, act_p_b, _, inh_p_b, _ = percent_curves(Xp_b, Xm_b)
+
+	print("files:", csv_path_a, "|", csv_path_b)
+	print("rats (A/B):", int(df_a["rat_id"].nunique()), "/", int(df_b["rat_id"].nunique()))
+	print("cells (A/B):", len(labels_a), "/", len(labels_b))
+
+	fig, axes = plt.subplots(2, 1, figsize=(5, 6), constrained_layout=True)
+
+	# activated (ds+ from both)
+	axes[0].set_title("DS+ Activated")
+	# axes[0].plot(centers_a, act_p_a, color="#0077ff", lw=1, label=f"{csv_path_a.stem} ds+ activated")
+	axes[0].plot(centers_a, act_p_a, color="#0077ff", lw=1, label=f"control")
+	axes[0].plot(centers_b, act_p_b, color="#0077ff", lw=1, ls="--", label=f"stressed")
+	axes[0].set_xlim(-1.0, 3.5)
+	axes[0].set_ylim(0, 20)
+	axes[0].set_ylabel("cells (%)")
+	axes[0].axvline(0, color="k", lw=0.3)
+	axes[0].axvline(3, color="k", lw=0.3)
+	axes[0].axvline(3.5, color="k", lw=0.3)
+	axes[0].legend()
+
+	# inhibited (ds+ from both)
+	axes[1].set_title("DS+ Inhibited")
+	axes[1].plot(centers_a, inh_p_a, color="#ff2f00", lw=1, label=f"control")
+	axes[1].plot(centers_b, inh_p_b, color="#ff2f00", lw=1, ls="--", label=f"stressed")
+	axes[1].set_xlim(-1.0, 3.5)
+	axes[1].set_ylim(0, 20)
+	axes[1].set_ylabel("cells (%)")
+	axes[1].axvline(0, color="k", lw=0.3)
+	axes[1].axvline(3, color="k", lw=0.3)
+	axes[1].axvline(3.5, color="k", lw=0.3)
+	axes[1].legend()
+
+	# bottom-only numeric labels at -1, 0, 1, 2, 3 (axis hidden)
+	for xval in (-1, 0, 1, 2, 3):
+		axes[0].text(
+			xval,
+			-0.03,
+			str(xval),
+			transform=axes[0].get_xaxis_transform(),
+			ha="center",
+			va="top",
+			color="black",
+			fontsize=8,
+			clip_on=False,
+		)
+		axes[1].text(
+			xval,
+			-0.03,
+			str(xval),
+			transform=axes[1].get_xaxis_transform(),
+			ha="center",
+			va="top",
+			color="black",
+			fontsize=8,
+			clip_on=False,
+		)
+
+	# hide x-axis lines, ticks, and labels on both panels
+	for ax in axes:
+		ax.get_xaxis().set_visible(False)
+		ax.spines['bottom'].set_visible(False)
+		ax.spines['top'].set_visible(False)
+		ax.spines['right'].set_visible(False)
+
+	out_png = csv_path_a.parent / f"{csv_path_a.stem}_and_{csv_path_b.stem}_dsplus_responsive.png"
+	fig.savefig(out_png, dpi=200)
+	print("saved:", out_png)
+
+
 def main():
-	csv_path = Path(sys.argv[1])
-	plot_responsive(csv_path)
+	args = [Path(p) for p in sys.argv[1:]]
+	if len(args) == 1:
+		plot_responsive(args[0])
+	elif len(args) == 2:
+		plot_combined_dsplus(args[0], args[1])
+	else:
+		print("usage: python cellResponsiveness.py <csv_path> [<csv_path_b>]")
 
 
 if __name__ == "__main__":
