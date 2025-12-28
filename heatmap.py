@@ -8,12 +8,18 @@ import pandas as pd  # read csv and groupby
 import matplotlib.pyplot as plt  # plotting
 from scipy.spatial.distance import pdist  # pairwise distances on rows
 from scipy.cluster.hierarchy import linkage, optimal_leaf_ordering, leaves_list  # clustering + olo
-from scipy.ndimage import gaussian_filter1d  # gaussian smoothing across time
+from scipy.ndimage import gaussian_filter1d, uniform_filter1d  # time smoothing
 
 # smoothing settings (no args)
-SMOOTH = True  # enable gaussian smoothing across time bins
-BIN_MS = 50    # each bin is 50 ms
-SIGMA_MS = 100 # gaussian sigma ~100 ms (common range: 50–100 ms)
+# 0 = none, 1 = gaussian, 2 = sliding-window average
+SMOOTH = 1
+BIN_MS = 50          # each bin is 50 ms
+GAUSS_SIGMA_MS = 100 # gaussian sigma (typical: 50–100 ms)
+SW_WIDTH_MS = 200    # sliding window width (e.g., 200 ms)
+SW_STEP_MS = 50      # step size (50 ms bins -> effectively step=1 bin)
+
+# trial selection
+FIRST_BLOCK_ONLY = True  # if true, use the first 1–150 block per (rat_id, unit_id, trial_type)
 
 
 def load_df(csv_path: Path) -> pd.DataFrame:
@@ -29,14 +35,28 @@ def load_df(csv_path: Path) -> pd.DataFrame:
 	return pd.read_csv(csv_path, header=None, names=cols)
 
 
-def smooth_matrix(data: np.ndarray, sigma_bins: float) -> np.ndarray:
+def smooth_gaussian(data: np.ndarray, sigma_bins: float) -> np.ndarray:
 	# smooth along time (axis=1) with gaussian kernel
 	return gaussian_filter1d(data, sigma=sigma_bins, axis=1, mode="nearest")
 
 
+def smooth_sliding(data: np.ndarray, win_bins: int) -> np.ndarray:
+	# sliding-window average along time (axis=1); step is 1 bin -> same length
+	win_bins = max(1, int(win_bins))
+	return uniform_filter1d(data, size=win_bins, axis=1, mode="nearest")
+
+
 def compute_extinction_plus_minus(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, list[str]]:
+	# pick first 1–150 block per (rat_id, unit_id, trial_type) if enabled
+	if FIRST_BLOCK_ONLY:
+		df_in = df.sort_index().drop_duplicates(
+			subset=["rat_id", "unit_id", "trial_num", "trial_type"], keep="first"
+		)
+	else:
+		df_in = df
+
 	# select extinction trials 50–150
-	ext = df[(df["trial_num"] >= 50) & (df["trial_num"] <= 150)]
+	ext = df_in[(df_in["trial_num"] >= 50) & (df_in["trial_num"] <= 150)]
 
 	# average bins per unique (rat_id, unit_id) separately for ds+ and ds-
 	bin_cols = [f"bin_{i+1}" for i in range(100)]
@@ -180,7 +200,7 @@ def plot_pair_heatmap(data_plus: np.ndarray, data_minus: np.ndarray, labels: lis
 		origin="lower",
 	)
 	axes[0].set_title(f"{title_prefix} ds+")
-	axes[0].set_ylabel("neurons (sorted)")
+	axes[0].set_ylabel("cells")
 	axes[0].axvline(0, color="k", linewidth=0.6)
 	axes[0].axvline(3, color="k", linewidth=0.6)
 	fig.colorbar(im1, ax=axes[0])
@@ -197,7 +217,7 @@ def plot_pair_heatmap(data_plus: np.ndarray, data_minus: np.ndarray, labels: lis
 	)
 	axes[1].set_title(f"{title_prefix} ds-")
 	axes[1].set_xlabel("time (s) from cue onset")
-	axes[1].set_ylabel("neurons (sorted)")
+	axes[1].set_ylabel("cells")
 	axes[1].axvline(0, color="k", linewidth=0.6)
 	axes[1].axvline(3, color="k", linewidth=0.6)
 	fig.colorbar(im2, ax=axes[1])
@@ -217,11 +237,15 @@ def main():
 	df = load_df(csv_path)
 	data_plus, data_minus, labels = compute_extinction_plus_minus(df)
 
-	# optional gaussian smoothing across time
-	if SMOOTH:
-		sigma_bins = SIGMA_MS / BIN_MS
-		data_plus = smooth_matrix(data_plus, sigma_bins)
-		data_minus = smooth_matrix(data_minus, sigma_bins)
+	# optional smoothing across time
+	if SMOOTH == 1:
+		sigma_bins = GAUSS_SIGMA_MS / BIN_MS
+		data_plus = smooth_gaussian(data_plus, sigma_bins)
+		data_minus = smooth_gaussian(data_minus, sigma_bins)
+	elif SMOOTH == 2:
+		win_bins = SW_WIDTH_MS / BIN_MS  # step is 1 bin -> same length
+		data_plus = smooth_sliding(data_plus, win_bins)
+		data_minus = smooth_sliding(data_minus, win_bins)
 	stem = csv_path.with_suffix("").stem
 	out_dir = csv_path.parent
 
