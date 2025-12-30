@@ -109,10 +109,23 @@ def epoch_percentages_dsplus(Xp: np.ndarray) -> dict:
 	inh_s = (W_rs[:, es_mask] < -2.0).sum(axis=1) >= 6
 	inh_l = (W_l[:, el_mask] < -2.0).sum(axis=1) >= 1
 
+	# counts and percentages
+	total = Xp.shape[0]
+	def stats(act: np.ndarray, inh: np.ndarray) -> dict:
+		act_n = int(act.sum())
+		inh_n = int(inh.sum())
+		return {
+			"act": (act.mean() * 100.0),
+			"inh": (inh.mean() * 100.0),
+			"act_n": act_n,
+			"inh_n": inh_n,
+			"total": total,
+		}
+
 	return {
-		"ToneR": {"act": act_r.mean() * 100.0, "inh": inh_r.mean() * 100.0},
-		"ToneS": {"act": act_s.mean() * 100.0, "inh": inh_s.mean() * 100.0},
-		"Lever": {"act": act_l.mean() * 100.0, "inh": inh_l.mean() * 100.0},
+		"ToneR": stats(act_r, inh_r),
+		"ToneS": stats(act_s, inh_s),
+		"Lever": stats(act_l, inh_l),
 	}
 
 
@@ -128,6 +141,14 @@ def plot_combined_dsplus(csv_path_a: Path, csv_path_b: Path):
 	print("files:", csv_path_a, "|", csv_path_b)
 	print("rats (A/B):", int(df_a["rat_id"].nunique()), "/", int(df_b["rat_id"].nunique()))
 	print("cells (A/B):", len(labels_a), "/", len(labels_b))
+
+	# concise responsive counts per epoch (activated, inhibited)
+	def fmt_counts(per: dict, epoch: str) -> str:
+		p = per[epoch]
+		return f"{p['act_n']},{p['inh_n']}"
+
+	for e in ["ToneR", "ToneS", "Lever"]:
+		print(f"{e} responsive (control,stressed): {fmt_counts(per_a, e)} | {fmt_counts(per_b, e)}")
 
 	# build grouped bar chart
 	epochs = ["ToneR", "ToneS", "Lever"]
@@ -185,9 +206,17 @@ def plot_epoch_timecourses_dsplus(csv_path_a: Path, csv_path_b: Path):
 	mS = (centers >= 0.5) & (centers <= 3.0)
 	mL = (centers >= 3.0) & (centers <= 3.4)
 
-	# selection rules (|Z|>2)
+	# # selection rules (|Z|>2)
+	# def select_indices(W: np.ndarray, mask: np.ndarray, min_bins: int) -> np.ndarray:
+	# 	return (np.abs(W[:, mask]) > 2.0).sum(axis=1) >= min_bins
+
+	# selection rules (activated only: Z>2)
 	def select_indices(W: np.ndarray, mask: np.ndarray, min_bins: int) -> np.ndarray:
-		return (np.abs(W[:, mask]) > 2.0).sum(axis=1) >= min_bins
+		return (W[:, mask] > 2.0).sum(axis=1) >= min_bins
+
+	# selection rules (inhibited only: Z<-2)
+	# def select_indices(W: np.ndarray, mask: np.ndarray, min_bins: int) -> np.ndarray:
+	# 	return (W[:, mask] <- 2.0).sum(axis=1) >= min_bins
 
 	idx_R_a = select_indices(W_a, mR, 1)
 	idx_S_a = select_indices(W_a, mS, 6)
@@ -195,11 +224,6 @@ def plot_epoch_timecourses_dsplus(csv_path_a: Path, csv_path_b: Path):
 	idx_R_b = select_indices(W_b, mR, 1)
 	idx_S_b = select_indices(W_b, mS, 6)
 	idx_L_b = select_indices(W_b, mL, 1)
-
-	print("epoch counts (control): ToneR/ToneS/Lever =",
-		int(idx_R_a.sum()), "/", int(idx_S_a.sum()), "/", int(idx_L_a.sum()))
-	print("epoch counts (stressed): ToneR/ToneS/Lever =",
-		int(idx_R_b.sum()), "/", int(idx_S_b.sum()), "/", int(idx_L_b.sum()))
 
 	# helper to mean±SEM for indices
 	def mean_sem(W: np.ndarray, idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -215,6 +239,30 @@ def plot_epoch_timecourses_dsplus(csv_path_a: Path, csv_path_b: Path):
 	M_R_b, S_R_b = mean_sem(W_b, idx_R_b)
 	M_S_b, S_S_b = mean_sem(W_b, idx_S_b)
 	M_L_b, S_L_b = mean_sem(W_b, idx_L_b)
+
+	# spread stats (band width = 2*SEM), reported within epoch windows
+	def spread_stats(centers: np.ndarray, sem: np.ndarray, mask: np.ndarray) -> tuple[float, float, float, float, float]:
+		width = 2.0 * sem[mask]
+		avg = float(width.mean()) if width.size else 0.0
+		if width.size:
+			imax = int(np.argmax(width))
+			imin = int(np.argmin(width))
+			max_v = float(width[imax])
+			min_v = float(width[imin])
+			max_t = float(centers[mask][imax])
+			min_t = float(centers[mask][imin])
+		else:
+			max_v = min_v = max_t = min_t = 0.0
+		return avg, max_v, max_t, min_v, min_t
+
+	def print_spread(name: str, mask: np.ndarray, Sa: np.ndarray, Sb: np.ndarray):
+		avg_a, max_a, tmax_a, min_a, tmin_a = spread_stats(centers, Sa, mask)
+		avg_b, max_b, tmax_b, min_b, tmin_b = spread_stats(centers, Sb, mask)
+		print(f"{name} spread (2*SEM z; control/stressed): avg {avg_a:.2f}/{avg_b:.2f}, max {max_a:.2f}@{tmax_a:.2f}s/{max_b:.2f}@{tmax_b:.2f}s, min {min_a:.2f}@{tmin_a:.2f}s/{min_b:.2f}@{tmin_b:.2f}s")
+
+	print_spread("ToneR", mR, S_R_a, S_R_b)
+	print_spread("ToneS", mS, S_S_a, S_S_b)
+	print_spread("Lever", mL, S_L_a, S_L_b)
 
 	# plot three stacked subplots: ToneR, ToneS, Lever (DS+ only)
 	fig, axes = plt.subplots(3, 1, figsize=(8, 10), constrained_layout=True, sharex=True)
