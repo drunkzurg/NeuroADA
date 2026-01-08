@@ -1,3 +1,4 @@
+# python .\cueResponsiveness.py "csv_out\PFC_con_6.csv" "csv_out\PFC_str_6.csv" ->selection activated only
 import sys  # read arg
 from pathlib import Path  # paths
 import numpy as np  # arrays
