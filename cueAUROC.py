@@ -1,3 +1,4 @@
+# run: python cueAUROC.py path\to\file.csv
 import sys
 from pathlib import Path
 import numpy as np
@@ -186,7 +187,9 @@ def plot_auroc_timecourse(csv_path: Path):
 	ax.plot(centers, M_L, linestyle="-", color="#333333", lw=2.0, label="Lever")
 	ax.axhline(0.5, color="#999999", lw=1.0, linestyle="-")
 	ax.set_xlim(-1.0, 3.5)
-	ax.set_ylim(0.0, 1.0)
+#  y axis scaling
+	# ax.set_ylim(0.35, 0.70)
+	ax.set_ylim(0.20, 0.80)
 	ax.set_xlabel("time (s)")
 	ax.set_ylabel("auROC")
 	ax.legend()
