@@ -9,6 +9,11 @@ import matplotlib.pyplot as plt
 BIN_MS = 50
 WIN_MS = 200  # window width
 
+# Selectivity configuration for ideal-epoch search
+# SELECT_MODE: 'pos' (Z > Z_THRESH), 'neg' (Z < -Z_THRESH), 'abs' (|Z| > Z_THRESH)
+SELECT_MODE = "pos"
+Z_THRESH = 2.0
+
 
 def load_df(csv_path: Path) -> pd.DataFrame:
 	bin_cols = [f"bin_{i+1}" for i in range(100)]
@@ -40,7 +45,10 @@ def window_indices(domain_end=3.5) -> tuple[list[tuple[int, int]], np.ndarray]:
 	t = time_axis()
 	win_bins = int(WIN_MS / BIN_MS)
 	end_idx = np.max(np.where(t <= domain_end)[0])
-	starts = list(range(0, end_idx - win_bins + 2))  # inclusive last start
+	# Ensure window right edge does not exceed domain_end.
+	# Last valid start index s satisfies: -1 + (s + win_bins) * 0.05 <= domain_end
+	last_start = end_idx - win_bins
+	starts = list(range(0, last_start + 1))  # inclusive last start
 	wins = [(s, s + win_bins) for s in starts]
 	centers = np.array([t[s:s + win_bins].mean() for s in starts])
 	return wins, centers
@@ -134,6 +142,75 @@ def selectivity_Z(auc_t: np.ndarray, mB: np.ndarray, mR: np.ndarray, mS: np.ndar
 	return Zs, stats
 
 
+def baseline_tendency(curves: dict, mB: np.ndarray):
+	# Compute across-neuron baseline auROC summary: mean, sd, and fraction > 0.5
+	if not mB.any() or not curves:
+		return None
+	vals = []
+	for _, auc_t in curves.items():
+		vals.append(float(auc_t[mB].mean()))
+	if not vals:
+		return None
+	arr = np.array(vals, dtype=float)
+	return float(arr.mean()), float(arr.std(ddof=0)), float((arr > 0.5).mean())
+
+
+def find_ideal_windows(curves: dict, centers: np.ndarray, mB: np.ndarray, mode: str = "pos"):
+	# Exhaustive search: among all windows with left edge >= 0,
+	# choose those with max selective count, then longest width (ties kept).
+	if not curves:
+		return None
+	keys = list(curves.keys())
+	arrs = [curves[k] for k in keys]
+	L = len(centers)
+	# Earliest start index whose left edge is t >= 0. With 50 ms steps and left at -1.0 + s*0.05
+	start_min = int(np.ceil((0.0 - (-1.0)) / (BIN_MS / 1000.0)))
+	if start_min >= L:
+		return None
+	# per-neuron baseline stats
+	base_mu = np.array([float(a[mB].mean()) if mB.any() else 0.5 for a in arrs], dtype=float)
+	base_sd = np.array([float(a[mB].std(ddof=0)) if mB.any() else 0.0 for a in arrs], dtype=float)
+	base_sd[base_sd == 0.0] = 1.0
+
+	def count_selective(s: int, e: int):
+		mu = np.array([a[s:e+1].mean() for a in arrs], dtype=float)
+		Z = (mu - base_mu) / base_sd
+		if mode == "pos":
+			mask = Z > Z_THRESH
+		elif mode == "neg":
+			mask = Z < -Z_THRESH
+		else:
+			mask = np.abs(Z) > Z_THRESH
+		return int(mask.sum()), mask
+
+	best_count = -1
+	best_width = -1
+	best = []
+	for s in range(start_min, L):
+		for e in range(s, L):
+			cnt, m = count_selective(s, e)
+			w = (e - s + 1)
+			if cnt > best_count:
+				best_count = cnt
+				best_width = w
+				best = [(s, e, cnt, m)]
+			elif cnt == best_count:
+				if w > best_width:
+					best_width = w
+					best = [(s, e, cnt, m)]
+				elif w == best_width:
+					best.append((s, e, cnt, m))
+
+	if not best:
+		return None
+	return {
+		"windows": best,
+		"best_count": best_count,
+		"best_width": best_width,
+		"keys": keys,
+	}
+
+
 def plot_auroc_timecourse(csv_path: Path):
 	df = load_df(csv_path)
 	df = assign_cell_ids(df)
@@ -180,6 +257,12 @@ def plot_auroc_timecourse(csv_path: Path):
 	      f"ToneS {int(np.sum(select_S))}",
 	      f"Lever {int(np.sum(select_L))}")
 
+	# baseline tendency across neurons (pre-cue auROC)
+	bt = baseline_tendency(curves, mB)
+	if bt is not None:
+		mean_b, sd_b, frac_above = bt
+		print(f"baseline tendency: mean {mean_b:.3f}, sd {sd_b:.3f}, frac(>0.5) {frac_above:.3f}")
+
 	# plot auROC(t) population trajectories
 	fig, ax = plt.subplots(figsize=(6, 4), constrained_layout=True)
 	ax.plot(centers, M_R, linestyle=":", color="#333333", lw=2.0, label="ToneR")
@@ -195,9 +278,53 @@ def plot_auroc_timecourse(csv_path: Path):
 	ax.legend()
 	ax.spines['top'].set_visible(False)
 	ax.spines['right'].set_visible(False)
-	out_png = csv_path.parent / f"{csv_path.stem}_auroc_timecourse.png"
+	out_png = csv_path.parent / f"{csv_path.stem}_cue_auroc_timecourse.png"
 	fig.savefig(out_png, dpi=200)
 	print("saved:", out_png)
+
+	# supplementary: ideal epoch plot (based on max selective count, longest width)
+	ideal = find_ideal_windows(curves, centers, mB, mode=SELECT_MODE)
+	if ideal is not None and ideal["windows"]:
+		keys = ideal["keys"]
+		# Print all tied best windows; plot the first
+		print("ideal epoch candidates (max count, longest width):")
+		for idx, (s, e, cnt, sel_mask) in enumerate(ideal["windows"]):
+			start_bin = wins[s][0]
+			end_bin_excl = wins[e][1]
+			left_edge = -1.0 + start_bin * (BIN_MS / 1000.0)
+			right_edge = -1.0 + end_bin_excl * (BIN_MS / 1000.0)
+			duration_s = right_edge - left_edge
+			tag = " [plot]" if idx == 0 else ""
+			print(
+				f" - {left_edge:.3f}..{right_edge:.3f}s (width {duration_s:.3f}s, selective {cnt}/{len(keys)}){tag}"
+			)
+
+		# Use the first for plotting
+		s, e, cnt, sel_mask = ideal["windows"][0]
+		chosen_keys = [k for k, m in zip(keys, sel_mask) if m]
+		if len(chosen_keys) > 0:
+			arr = np.stack([curves[k] for k in chosen_keys], axis=0)
+			M_I = arr.mean(axis=0)
+		else:
+			M_I = np.full_like(centers, 0.5, dtype=float)
+		start_bin = wins[s][0]
+		end_bin_excl = wins[e][1]
+		left_edge = -1.0 + start_bin * (BIN_MS / 1000.0)
+		right_edge = -1.0 + end_bin_excl * (BIN_MS / 1000.0)
+		fig2, ax2 = plt.subplots(figsize=(6, 4), constrained_layout=True)
+		ax2.axhline(0.5, color="#B5B5B5", lw=0.8)
+		ax2.plot(centers, M_I, color="#333333", lw=1.5, label="Max Epoch")
+		ax2.axvspan(left_edge, right_edge, color="#189fbe", alpha=0.15)
+		ax2.set_xlim(-1.0, 3.5)
+		ax2.set_ylim(0, 1)
+		ax2.set_xlabel("time (s)")
+		ax2.set_ylabel("auROC")
+		ax2.legend()
+		ax2.spines['top'].set_visible(False)
+		ax2.spines['right'].set_visible(False)
+		out_png2 = csv_path.parent / f"{csv_path.stem}_cue_auroc_ideal_epoch.png"
+		fig2.savefig(out_png2, dpi=200)
+		print("saved:", out_png2)
 
 
 def main():
