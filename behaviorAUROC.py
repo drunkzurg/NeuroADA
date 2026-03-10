@@ -11,7 +11,7 @@ WIN_MS = 200  # window width
 
 # Selectivity configuration
 # SELECT_MODE: 'pos' (Z > Z_THRESH), 'neg' (Z < -Z_THRESH), 'abs' (|Z| > Z_THRESH)
-SELECT_MODE = "pos"
+SELECT_MODE = "neg"
 Z_THRESH = 2.0
 
 
