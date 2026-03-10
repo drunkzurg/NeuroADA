@@ -1,4 +1,3 @@
-
 """bgpfaAlignment.py
 
 Phase 1 (raw activity):
