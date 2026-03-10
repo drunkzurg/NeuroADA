@@ -26,7 +26,7 @@ import time
 
 # -------------------- User parameters --------------------
 
-RAT_ID = 6
+RAT_ID = 5
 
 # Extinction trials (inclusive)
 TRIAL_MIN = 50
@@ -34,6 +34,10 @@ TRIAL_MAX = 100
 
 # DS+ only (trial_type==1)
 DS_PLUS_ONLY = True
+
+# If True, fit the bGPFA model using BOTH DS+ and DS− trials (shared latent space),
+# and save an overlay plot comparing DS+ vs DS− trajectories after baseline-centering.
+FIT_BOTH_TRIAL_TYPES = True
 
 # Data bins: 100 bins spanning -1..4 seconds (50 ms per bin)
 BIN_MS = 50
@@ -52,6 +56,10 @@ MAX_STEPS = 600
 N_MC = 5
 LRATE = 7.5e-2
 PRINT_EVERY = 100
+
+# Optional: show an interactive 3D latent trajectory (top-3 ARD dims)
+# Opens a pop-up window after the 2D PNG has been saved.
+SHOW_3D_WIDGET = True
 
 
 def load_df(csv_path: Path) -> pd.DataFrame:
@@ -104,6 +112,76 @@ def compute_rat_extinction_mean(df: pd.DataFrame, rat_id: int) -> np.ndarray:
 	return mat.to_numpy(dtype=float)
 
 
+def build_trial_tensor(
+	df: pd.DataFrame,
+	rat_id: int,
+	trial_min: int,
+	trial_max: int,
+	trial_types: set[int] | None,
+) -> tuple[np.ndarray, list[int], list[int], list[int]]:
+	"""Return Y with shape (n_trials, n_cells, 100) for selected extinction trials.
+
+	Parameters
+	----------
+	trial_types:
+		- {1} for DS+
+		- {0} for DS−
+		- None for both
+
+	Returns
+	-------
+	Y_trials : (n_trials, n_cells, 100)
+	trial_nums : list of trial numbers in axis-0 order
+	cell_ids : list of cell ids in axis-1 order
+	trial_type_per_trial : list[int] (0/1) aligned to trial_nums
+	"""
+	bin_cols = [f"bin_{i+1}" for i in range(100)]
+	use = df[(df["rat_id"] == rat_id) & (df["trial_num"] >= trial_min) & (df["trial_num"] <= trial_max)].copy()
+	if trial_types is not None:
+		use = use[use["trial_type"].isin(sorted(trial_types))]
+	if use.empty:
+		return np.zeros((0, 0, 100), dtype=float), [], [], []
+
+	desired_trials = sorted(use["trial_num"].unique().astype(int).tolist())
+
+	# Determine the per-trial trial_type (should be consistent across cells; use mode as robust fallback)
+	trial_type_series = use.groupby("trial_num")["trial_type"].agg(lambda s: int(s.mode().iloc[0]))
+	trial_type_per_trial = [int(trial_type_series.loc[tn]) for tn in desired_trials]
+
+	# rows should be unique per (cell_id, trial_num); if not, average duplicates
+	grp = use.groupby(["cell_id", "trial_num"], sort=True)[bin_cols].mean()
+
+	# cells with complete coverage of desired trials
+	trial_counts = grp.reset_index().groupby("cell_id")["trial_num"].nunique()
+	complete_cells = sorted([int(cid) for cid, k in trial_counts.items() if int(k) == len(desired_trials)])
+
+	if complete_cells:
+		cell_ids = complete_cells
+		trial_nums = desired_trials
+		mat = grp.unstack("trial_num").reindex(cell_ids)
+		Y_cells_trials = np.stack(
+			[mat.xs(tn, axis=1, level=1).to_numpy(dtype=float) for tn in trial_nums],
+			axis=0,
+		)
+		return Y_cells_trials, trial_nums, cell_ids, trial_type_per_trial
+
+	# Fallback: intersection of trials across all available cells
+	all_cells = sorted([int(x) for x in grp.index.get_level_values(0).unique()])
+	per_cell_trials = grp.reset_index().groupby("cell_id")["trial_num"].apply(lambda s: set(int(x) for x in s.values))
+	common_trials = set(desired_trials)
+	for s in per_cell_trials.values:
+		common_trials &= s
+	trial_nums = sorted(common_trials)
+	if not trial_nums or not all_cells:
+		return np.zeros((0, 0, 100), dtype=float), [], [], []
+
+	trial_type_per_trial = [int(trial_type_series.loc[tn]) for tn in trial_nums]
+	cell_ids = all_cells
+	mat = grp.unstack("trial_num").reindex(cell_ids)
+	Y_cells_trials = np.stack([mat.xs(tn, axis=1, level=1).to_numpy(dtype=float) for tn in trial_nums], axis=0)
+	return Y_cells_trials, trial_nums, cell_ids, trial_type_per_trial
+
+
 def build_dsplus_trial_tensor(
 	df: pd.DataFrame,
 	rat_id: int,
@@ -117,47 +195,14 @@ def build_dsplus_trial_tensor(
 	- Try to keep only cells that have all desired trials (trial_min..trial_max).
 	- If that yields no cells, fall back to the intersection of trials available across cells.
 	"""
-	bin_cols = [f"bin_{i+1}" for i in range(100)]
-	use = df[(df["rat_id"] == rat_id) & (df["trial_num"] >= trial_min) & (df["trial_num"] <= trial_max)].copy()
-	use = use[use["trial_type"] == 1] if DS_PLUS_ONLY else use
-	if use.empty:
-		return np.zeros((0, 0, 100), dtype=float), [], []
-
-	desired_trials = list(range(trial_min, trial_max + 1))
-
-	# rows should be unique per (cell_id, trial_num); if not, average duplicates
-	grp = use.groupby(["cell_id", "trial_num"], sort=True)[bin_cols].mean()
-
-	# cells with complete coverage of desired trials
-	trial_counts = grp.reset_index().groupby("cell_id")["trial_num"].nunique()
-	complete_cells = sorted([int(cid) for cid, k in trial_counts.items() if int(k) == len(desired_trials)])
-
-	if complete_cells:
-		cell_ids = complete_cells
-		trial_nums = desired_trials
-		mat = grp.unstack("trial_num").reindex(cell_ids)
-		# mat is (n_cells, 100) with columns as MultiIndex (bin, trial)
-		Y_cells_trials = np.stack([
-			mat.xs(tn, axis=1, level=1).to_numpy(dtype=float) for tn in trial_nums
-		], axis=0)  # (n_trials, n_cells, 100)
-		return Y_cells_trials, trial_nums, cell_ids
-
-	# Fallback: intersection of trials across all available cells
-	all_cells = sorted([int(x) for x in grp.index.get_level_values(0).unique()])
-	per_cell_trials = grp.reset_index().groupby("cell_id")["trial_num"].apply(lambda s: set(int(x) for x in s.values))
-	common_trials = set(desired_trials)
-	for s in per_cell_trials.values:
-		common_trials &= s
-	trial_nums = sorted(common_trials)
-	if not trial_nums or not all_cells:
-		return np.zeros((0, 0, 100), dtype=float), [], []
-
-	cell_ids = all_cells
-	mat = grp.unstack("trial_num").reindex(cell_ids)
-	Y_cells_trials = np.stack([
-		mat.xs(tn, axis=1, level=1).to_numpy(dtype=float) for tn in trial_nums
-	], axis=0)
-	return Y_cells_trials, trial_nums, cell_ids
+	Y, trial_nums, cell_ids, _trial_types = build_trial_tensor(
+		df=df,
+		rat_id=rat_id,
+		trial_min=trial_min,
+		trial_max=trial_max,
+		trial_types={1} if DS_PLUS_ONLY else None,
+	)
+	return Y, trial_nums, cell_ids
 
 
 def estimate_sigma_from_trials(Y_trials: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -227,12 +272,16 @@ def save_raw_activity_heatmap(csv_path: Path, rat_id: int):
 	out_path = out_dir / f"{csv_path.stem}_rat{rat_id}_raw_activity.png"
 	fig.savefig(out_path, dpi=200)
 	print("saved:", out_path)
+	plt.close(fig)
 
 	# Build trial tensor and estimate sigma for later Gaussian likelihood modeling
-	Y_trials, trial_nums, cell_ids = build_dsplus_trial_tensor(df, rat_id, TRIAL_MIN, TRIAL_MAX)
+	# Default behavior: DS+ only (for backwards compatibility). Optional: include DS− too.
+	trial_types = None if FIT_BOTH_TRIAL_TYPES else ({1} if DS_PLUS_ONLY else None)
+	Y_trials, trial_nums, cell_ids, trial_type_per_trial = build_trial_tensor(df, rat_id, TRIAL_MIN, TRIAL_MAX, trial_types)
 	if Y_trials.shape[0] >= 2 and Y_trials.shape[1] >= 1:
 		sigma_cells, sigma_t = estimate_sigma_from_trials(Y_trials)
-		print(f"DS+ extinction tensor: trials {len(trial_nums)}, cells {len(cell_ids)}, shape {tuple(Y_trials.shape)}")
+		label = "DS+/DS−" if FIT_BOTH_TRIAL_TYPES else "DS+"
+		print(f"{label} extinction tensor: trials {len(trial_nums)}, cells {len(cell_ids)}, shape {tuple(Y_trials.shape)}")
 		print(
 			"sigma (trial-to-trial) per cell:",
 			f"mean {float(np.mean(sigma_cells)):.3f}",
@@ -268,11 +317,13 @@ def save_raw_activity_heatmap(csv_path: Path, rat_id: int):
 		out_path_s = out_dir / f"{csv_path.stem}_rat{rat_id}_sigma_heatmap.png"
 		fig_s.savefig(out_path_s, dpi=200)
 		print("saved:", out_path_s)
+		plt.close(fig_s)
 
 		if DO_FIT_BGPFA:
 			fit_bgpfa_and_plots(
 				Y_trials=Y_trials,
 				sigma_cells=sigma_cells,
+				trial_type_per_trial=trial_type_per_trial,
 				out_dir=out_dir,
 				stem=f"{csv_path.stem}_rat{rat_id}",
 			)
@@ -283,6 +334,7 @@ def save_raw_activity_heatmap(csv_path: Path, rat_id: int):
 def fit_bgpfa_and_plots(
 	Y_trials: np.ndarray,
 	sigma_cells: np.ndarray,
+	trial_type_per_trial: list[int],
 	out_dir: Path,
 	stem: str,
 ):
@@ -368,9 +420,11 @@ def fit_bgpfa_and_plots(
 	out1 = out_dir / f"{stem}_bgpfa_dim_scales.png"
 	fig1.savefig(out1, dpi=200)
 	print("saved:", out1)
+	plt.close(fig1)
 
 	# MIT-style: 2D latent trajectory for two most informative dimensions
-	X = mod.lat_dist.lat_mu.detach().cpu().numpy()[0, ...]  # (T, d_fit)
+	lat_mu_all = mod.lat_dist.lat_mu.detach().cpu().numpy()  # (ntrials, T, d_fit)
+	X = lat_mu_all[0, ...]  # (T, d_fit) single-trial view (kept for backwards compatibility)
 	order = np.argsort(-dim_scales)
 	X = X[..., order]
 
@@ -406,6 +460,82 @@ def fit_bgpfa_and_plots(
 	out2 = out_dir / f"{stem}_bgpfa_latents_2d.png"
 	fig2.savefig(out2, dpi=200)
 	print("saved:", out2)
+	plt.close(fig2)
+
+	# If the fit included both DS+ and DS− trials, save a contrast plot in the same latent space.
+	# Baseline alignment: subtract each condition's baseline mean (t < 0) so both start aligned.
+	if FIT_BOTH_TRIAL_TYPES and trial_type_per_trial and len(trial_type_per_trial) == ntrials:
+		lat_sorted = lat_mu_all[..., order]  # (ntrials, T, d_fit)
+		baseline_idx = np.where(t_sec < 0.0)[0]
+		idx_plus = [i for i, tt in enumerate(trial_type_per_trial) if int(tt) == 1]
+		idx_minus = [i for i, tt in enumerate(trial_type_per_trial) if int(tt) == 0]
+		if idx_plus and idx_minus:
+			Xp = lat_sorted[idx_plus, :, :2].mean(axis=0)  # (T, 2)
+			Xm = lat_sorted[idx_minus, :, :2].mean(axis=0)  # (T, 2)
+			bp = Xp[baseline_idx].mean(axis=0) if baseline_idx.size else Xp[tplot[0]]
+			bm = Xm[baseline_idx].mean(axis=0) if baseline_idx.size else Xm[tplot[0]]
+			Xp0 = Xp - bp
+			Xm0 = Xm - bm
+
+			figc, axc = plt.subplots(figsize=(6, 5), constrained_layout=True)
+			axc.plot(Xp0[tplot, 0], Xp0[tplot, 1], color="#111111", lw=1.8, label="DS+")
+			axc.plot(Xm0[tplot, 0], Xm0[tplot, 1], color="#666666", lw=1.8, linestyle="--", label="DS−")
+			# Mark cue onset (t=0) point for each curve
+			zero_idx = int(np.argmin(np.abs(t_sec - 0.0)))
+			axc.scatter([Xp0[zero_idx, 0]], [Xp0[zero_idx, 1]], color="#111111", s=30)
+			axc.scatter([Xm0[zero_idx, 0]], [Xm0[zero_idx, 1]], color="#666666", s=30)
+			axc.set_xlabel("latent dim 1 (baseline-centered)")
+			axc.set_ylabel("latent dim 2 (baseline-centered)")
+			axc.set_xticks([])
+			axc.set_yticks([])
+			axc.spines["top"].set_visible(False)
+			axc.spines["right"].set_visible(False)
+			axc.legend(frameon=False)
+			outc = out_dir / f"{stem}_bgpfa_dsplus_vs_dsminus.png"
+			figc.savefig(outc, dpi=200)
+			print("saved:", outc)
+			plt.close(figc)
+		else:
+			print("DS+/DS− contrast plot skipped: need at least one DS+ trial and one DS− trial in the fit.")
+
+	# Interactive 3D widget: top-3 ARD-ranked latents.
+	# This is shown (not saved) and is opened only after the 2D plot has been saved.
+	if SHOW_3D_WIDGET:
+		if X.shape[1] < 3:
+			print("3D widget skipped: need at least 3 latent dimensions.")
+			return
+		fig3 = plt.figure(figsize=(7, 6), constrained_layout=True)
+		ax3 = fig3.add_subplot(111, projection="3d")
+		ax3.scatter(
+			X[tplot, 0],
+			X[tplot, 1],
+			X[tplot, 2],
+			c=tplot,
+			cmap="coolwarm",
+			s=28,
+			depthshade=False,
+			edgecolors="none",
+		)
+		for idx in tplot:
+			ax3.text(
+				float(X[idx, 0]),
+				float(X[idx, 1]),
+				float(X[idx, 2]),
+				f"{t_sec[idx]:.2f}",
+				fontsize=7,
+				color="#111111",
+				alpha=0.9,
+			)
+		ax3.set_xlabel("latent dim 1")
+		ax3.set_ylabel("latent dim 2")
+		ax3.set_zlabel("latent dim 3")
+		ax3.set_title("bGPFA latent trajectory (top-3 dims)")
+		# Keep it clean like the 2D plot
+		ax3.set_xticks([])
+		ax3.set_yticks([])
+		ax3.set_zticks([])
+		plt.show()
+		plt.close(fig3)
 
 
 def main():
