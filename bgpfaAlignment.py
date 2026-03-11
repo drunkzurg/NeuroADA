@@ -26,18 +26,14 @@ import time
 
 # -------------------- User parameters --------------------
 
-RAT_ID = 5
+RAT_ID = 10
 
 # Extinction trials (inclusive)
 TRIAL_MIN = 50
-TRIAL_MAX = 100
+TRIAL_MAX = 150
 
 # DS+ only (trial_type==1)
 DS_PLUS_ONLY = True
-
-# If True, fit the bGPFA model using BOTH DS+ and DS− trials (shared latent space),
-# and save an overlay plot comparing DS+ vs DS− trajectories after baseline-centering.
-FIT_BOTH_TRIAL_TYPES = True
 
 # Data bins: 100 bins spanning -1..4 seconds (50 ms per bin)
 BIN_MS = 50
@@ -46,6 +42,19 @@ BIN_MS = 50
 # - "mean": mean over time of std(trials)
 # - "rms":  sqrt(mean over time of var(trials))
 SIGMA_AGG = "rms"
+
+# If True, estimate sigma from within-condition variability (press vs no-press)
+# and pool them, to avoid decision-related mean differences inflating sigma.
+SIGMA_WITHIN_CONDITION = True
+
+# Optional hybrid sigma: make baseline (-1..0s) noise common across conditions,
+# but estimate post-baseline noise from within-condition variability.
+# This can reduce apparent baseline differences driven by label imbalance.
+SIGMA_HYBRID_BASELINE_COMMON = True
+
+# Smoothness/overfitting knob: scale the fixed Gaussian sigma passed to the model.
+# Larger values encourage smoother latents (less bending) but can underfit.
+SIGMA_SCALE = 2
 
 # bGPFA fit parameters (mgplvm)
 DO_FIT_BGPFA = True
@@ -60,6 +69,17 @@ PRINT_EVERY = 100
 # Optional: show an interactive 3D latent trajectory (top-3 ARD dims)
 # Opens a pop-up window after the 2D PNG has been saved.
 SHOW_3D_WIDGET = True
+
+# If True, baseline-center press and no-press trajectories using a single shared
+# baseline anchor (computed from all trials), rather than centering each condition
+# by its own baseline mean.
+CENTER_BASELINE_SHARED = True
+
+# Decision axis settings (press vs no-press)
+# This is computed from inferred latents after fitting and used to rotate the 3D view.
+DO_DECISION_AXIS = True
+DECISION_AXIS_EPOCH = "ToneS"  # one of: Baseline, ToneR, ToneS, Lever, Full
+DECISION_AXIS_RIDGE = 1e-2
 
 
 def load_df(csv_path: Path) -> pd.DataFrame:
@@ -112,41 +132,31 @@ def compute_rat_extinction_mean(df: pd.DataFrame, rat_id: int) -> np.ndarray:
 	return mat.to_numpy(dtype=float)
 
 
-def build_trial_tensor(
+def build_dsplus_trial_tensor(
 	df: pd.DataFrame,
 	rat_id: int,
 	trial_min: int,
 	trial_max: int,
-	trial_types: set[int] | None,
-) -> tuple[np.ndarray, list[int], list[int], list[int]]:
-	"""Return Y with shape (n_trials, n_cells, 100) for selected extinction trials.
+	) -> tuple[np.ndarray, list[int], list[int], np.ndarray]:
+	"""Return Y with shape (n_trials, n_cells, 100) for DS+ extinction trials.
 
-	Parameters
-	----------
-	trial_types:
-		- {1} for DS+
-		- {0} for DS−
-		- None for both
-
-	Returns
-	-------
-	Y_trials : (n_trials, n_cells, 100)
-	trial_nums : list of trial numbers in axis-0 order
-	cell_ids : list of cell ids in axis-1 order
-	trial_type_per_trial : list[int] (0/1) aligned to trial_nums
+	We prefer a complete rectangular tensor with no NaNs for mgplvm.
+	Strategy:
+	- Try to keep only cells that have all desired trials (trial_min..trial_max).
+	- If that yields no cells, fall back to the intersection of trials available across cells.
 	"""
 	bin_cols = [f"bin_{i+1}" for i in range(100)]
 	use = df[(df["rat_id"] == rat_id) & (df["trial_num"] >= trial_min) & (df["trial_num"] <= trial_max)].copy()
-	if trial_types is not None:
-		use = use[use["trial_type"].isin(sorted(trial_types))]
+	use = use[use["trial_type"] == 1] if DS_PLUS_ONLY else use
 	if use.empty:
-		return np.zeros((0, 0, 100), dtype=float), [], [], []
+		return np.zeros((0, 0, 100), dtype=float), [], [], np.zeros((0,), dtype=bool)
 
-	desired_trials = sorted(use["trial_num"].unique().astype(int).tolist())
+	# Trial-level decision label (press vs no-press) for DS+ trials.
+	# We assume behavior is constant across rows for the same trial_num.
+	trial_behavior = use.groupby("trial_num")["behavior"].max()
+	press_by_trial = {int(tn): bool(v > 0) for tn, v in trial_behavior.items()}
 
-	# Determine the per-trial trial_type (should be consistent across cells; use mode as robust fallback)
-	trial_type_series = use.groupby("trial_num")["trial_type"].agg(lambda s: int(s.mode().iloc[0]))
-	trial_type_per_trial = [int(trial_type_series.loc[tn]) for tn in desired_trials]
+	desired_trials = list(range(trial_min, trial_max + 1))
 
 	# rows should be unique per (cell_id, trial_num); if not, average duplicates
 	grp = use.groupby(["cell_id", "trial_num"], sort=True)[bin_cols].mean()
@@ -159,11 +169,12 @@ def build_trial_tensor(
 		cell_ids = complete_cells
 		trial_nums = desired_trials
 		mat = grp.unstack("trial_num").reindex(cell_ids)
-		Y_cells_trials = np.stack(
-			[mat.xs(tn, axis=1, level=1).to_numpy(dtype=float) for tn in trial_nums],
-			axis=0,
-		)
-		return Y_cells_trials, trial_nums, cell_ids, trial_type_per_trial
+		# mat is (n_cells, 100) with columns as MultiIndex (bin, trial)
+		Y_cells_trials = np.stack([
+			mat.xs(tn, axis=1, level=1).to_numpy(dtype=float) for tn in trial_nums
+		], axis=0)  # (n_trials, n_cells, 100)
+		press_mask = np.array([press_by_trial.get(int(tn), False) for tn in trial_nums], dtype=bool)
+		return Y_cells_trials, trial_nums, cell_ids, press_mask
 
 	# Fallback: intersection of trials across all available cells
 	all_cells = sorted([int(x) for x in grp.index.get_level_values(0).unique()])
@@ -173,39 +184,21 @@ def build_trial_tensor(
 		common_trials &= s
 	trial_nums = sorted(common_trials)
 	if not trial_nums or not all_cells:
-		return np.zeros((0, 0, 100), dtype=float), [], [], []
+		return np.zeros((0, 0, 100), dtype=float), [], [], np.zeros((0,), dtype=bool)
 
-	trial_type_per_trial = [int(trial_type_series.loc[tn]) for tn in trial_nums]
 	cell_ids = all_cells
 	mat = grp.unstack("trial_num").reindex(cell_ids)
-	Y_cells_trials = np.stack([mat.xs(tn, axis=1, level=1).to_numpy(dtype=float) for tn in trial_nums], axis=0)
-	return Y_cells_trials, trial_nums, cell_ids, trial_type_per_trial
+	Y_cells_trials = np.stack([
+		mat.xs(tn, axis=1, level=1).to_numpy(dtype=float) for tn in trial_nums
+	], axis=0)
+	press_mask = np.array([press_by_trial.get(int(tn), False) for tn in trial_nums], dtype=bool)
+	return Y_cells_trials, trial_nums, cell_ids, press_mask
 
 
-def build_dsplus_trial_tensor(
-	df: pd.DataFrame,
-	rat_id: int,
-	trial_min: int,
-	trial_max: int,
-) -> tuple[np.ndarray, list[int], list[int]]:
-	"""Return Y with shape (n_trials, n_cells, 100) for DS+ extinction trials.
-
-	We prefer a complete rectangular tensor with no NaNs for mgplvm.
-	Strategy:
-	- Try to keep only cells that have all desired trials (trial_min..trial_max).
-	- If that yields no cells, fall back to the intersection of trials available across cells.
-	"""
-	Y, trial_nums, cell_ids, _trial_types = build_trial_tensor(
-		df=df,
-		rat_id=rat_id,
-		trial_min=trial_min,
-		trial_max=trial_max,
-		trial_types={1} if DS_PLUS_ONLY else None,
-	)
-	return Y, trial_nums, cell_ids
-
-
-def estimate_sigma_from_trials(Y_trials: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def estimate_sigma_from_trials(
+	Y_trials: np.ndarray,
+	press_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
 	"""Estimate per-cell sigma from trial-to-trial variability.
 
 	Parameters
@@ -220,7 +213,33 @@ def estimate_sigma_from_trials(Y_trials: np.ndarray) -> tuple[np.ndarray, np.nda
 	if Y_trials.ndim != 3 or Y_trials.shape[0] < 2 or Y_trials.shape[1] == 0:
 		return np.zeros((0,), dtype=float), np.zeros((0, 100), dtype=float)
 
-	sigma_t = np.std(Y_trials, axis=0, ddof=0)  # (n_cells, 100)
+	# Default: overall variability across all trials.
+	sigma_t_all = np.std(Y_trials, axis=0, ddof=0)  # (n_cells, T)
+	sigma_t = sigma_t_all
+
+	# Optional: pool within-condition (press/no-press) variability.
+	if SIGMA_WITHIN_CONDITION and press_mask is not None and press_mask.shape[0] == Y_trials.shape[0]:
+		m1 = press_mask.astype(bool)
+		m0 = ~m1
+		if int(m1.sum()) >= 2 and int(m0.sum()) >= 2:
+			Y1 = Y_trials[m1, ...]
+			Y0 = Y_trials[m0, ...]
+			# population variances (ddof=0) per cell/time
+			v1 = np.var(Y1, axis=0, ddof=0)
+			v0 = np.var(Y0, axis=0, ddof=0)
+			n1 = float(Y1.shape[0])
+			n0 = float(Y0.shape[0])
+			vpool = (n1 * v1 + n0 * v0) / (n1 + n0)
+			sigma_t_within = np.sqrt(vpool)
+			sigma_t = sigma_t_within
+
+			# Optional hybrid: baseline noise pooled across all trials, post-baseline within-condition.
+			if SIGMA_HYBRID_BASELINE_COMMON:
+				_, _, T = Y_trials.shape
+				t_sec = -1.0 + np.arange(T) * (BIN_MS / 1000.0)
+				base_mask = t_sec < 0.0
+				if int(base_mask.sum()) >= 1:
+					sigma_t[:, base_mask] = sigma_t_all[:, base_mask]
 	if SIGMA_AGG == "mean":
 		sigma_cells = sigma_t.mean(axis=1)
 	else:
@@ -275,20 +294,19 @@ def save_raw_activity_heatmap(csv_path: Path, rat_id: int):
 	plt.close(fig)
 
 	# Build trial tensor and estimate sigma for later Gaussian likelihood modeling
-	# Default behavior: DS+ only (for backwards compatibility). Optional: include DS− too.
-	trial_types = None if FIT_BOTH_TRIAL_TYPES else ({1} if DS_PLUS_ONLY else None)
-	Y_trials, trial_nums, cell_ids, trial_type_per_trial = build_trial_tensor(df, rat_id, TRIAL_MIN, TRIAL_MAX, trial_types)
+	Y_trials, trial_nums, cell_ids, press_mask = build_dsplus_trial_tensor(df, rat_id, TRIAL_MIN, TRIAL_MAX)
 	if Y_trials.shape[0] >= 2 and Y_trials.shape[1] >= 1:
-		sigma_cells, sigma_t = estimate_sigma_from_trials(Y_trials)
-		label = "DS+/DS−" if FIT_BOTH_TRIAL_TYPES else "DS+"
-		print(f"{label} extinction tensor: trials {len(trial_nums)}, cells {len(cell_ids)}, shape {tuple(Y_trials.shape)}")
+		sigma_cells, sigma_t = estimate_sigma_from_trials(Y_trials, press_mask=press_mask)
+		print(f"DS+ extinction tensor: trials {len(trial_nums)}, cells {len(cell_ids)}, shape {tuple(Y_trials.shape)}")
+		if len(trial_nums) > 0:
+			print(f"press trials: {int(press_mask.sum())}, no-press trials: {int((~press_mask).sum())}")
 		print(
 			"sigma (trial-to-trial) per cell:",
 			f"mean {float(np.mean(sigma_cells)):.3f}",
 			f"sd {float(np.std(sigma_cells, ddof=0)):.3f}",
 			f"min {float(np.min(sigma_cells)):.3f}",
 			f"max {float(np.max(sigma_cells)):.3f}",
-			f"(agg={SIGMA_AGG})",
+			f"(agg={SIGMA_AGG}, within_condition={SIGMA_WITHIN_CONDITION})",
 		)
 
 		# Save sigma heatmap (spread across trials)
@@ -323,7 +341,7 @@ def save_raw_activity_heatmap(csv_path: Path, rat_id: int):
 			fit_bgpfa_and_plots(
 				Y_trials=Y_trials,
 				sigma_cells=sigma_cells,
-				trial_type_per_trial=trial_type_per_trial,
+				press_mask=press_mask,
 				out_dir=out_dir,
 				stem=f"{csv_path.stem}_rat{rat_id}",
 			)
@@ -334,7 +352,7 @@ def save_raw_activity_heatmap(csv_path: Path, rat_id: int):
 def fit_bgpfa_and_plots(
 	Y_trials: np.ndarray,
 	sigma_cells: np.ndarray,
-	trial_type_per_trial: list[int],
+	press_mask: np.ndarray,
 	out_dir: Path,
 	stem: str,
 ):
@@ -348,7 +366,7 @@ def fit_bgpfa_and_plots(
 	fit_ts = torch.tensor(ts, dtype=torch.get_default_dtype())[None, None, :].to(device)
 
 	# Likelihood: Gaussian because bins are z-scores.
-	sig = np.maximum(sigma_cells.astype(float), 1e-3)
+	sig = np.maximum(sigma_cells.astype(float) * float(SIGMA_SCALE), 1e-3)
 	lik = mgp.likelihoods.Gaussian(n, sigma=torch.tensor(sig, dtype=torch.get_default_dtype()), learn_sigma=False)
 
 	manif = mgp.manifolds.Euclid(T, D_FIT)
@@ -422,9 +440,10 @@ def fit_bgpfa_and_plots(
 	print("saved:", out1)
 	plt.close(fig1)
 
-	# MIT-style: 2D latent trajectory for two most informative dimensions
+	# Extract inferred latents for all trials and sort by ARD scales
 	lat_mu_all = mod.lat_dist.lat_mu.detach().cpu().numpy()  # (ntrials, T, d_fit)
-	X = lat_mu_all[0, ...]  # (T, d_fit) single-trial view (kept for backwards compatibility)
+	# MIT-style: 2D latent trajectory for two most informative dimensions (use trial 0, as before)
+	X = lat_mu_all[0, ...]  # (T, d_fit)
 	order = np.argsort(-dim_scales)
 	X = X[..., order]
 
@@ -435,24 +454,230 @@ def fit_bgpfa_and_plots(
 	# Use the established experiment window (-1..3.5s)
 	t_sec = -1.0 + np.arange(T) * (BIN_MS / 1000.0)
 	tplot = np.where(t_sec <= 3.5)[0]
-	fig2, ax2 = plt.subplots(figsize=(6, 5), constrained_layout=True)
-	ax2.scatter(X[tplot, 0], X[tplot, 1], c=tplot, cmap="coolwarm", s=50, edgecolors="none")
+	base_idx = np.where((t_sec >= -1.0) & (t_sec < 0.0))[0]
+	def epoch_mask(name: str) -> np.ndarray:
+		name_l = str(name).lower()
+		if name_l == "baseline":
+			return (t_sec >= -1.0) & (t_sec < 0.0)
+		if name_l == "toner":
+			return (t_sec >= 0.0) & (t_sec <= 0.4)
+		if name_l == "tones":
+			return (t_sec >= 0.5) & (t_sec <= 3.0)
+		if name_l == "lever":
+			return (t_sec >= 3.0) & (t_sec <= 3.4)
+		return (t_sec >= -1.0) & (t_sec <= 3.5)
 
-	# Tiny timestamp label on every dot
-	for idx in tplot:
-		ax2.annotate(
-			f"{t_sec[idx]:.2f}",
-			(X[idx, 0], X[idx, 1]),
-			textcoords="offset points",
-			xytext=(2, 2),
-			ha="left",
-			va="bottom",
-			fontsize=6,
-			color="#111111",
-			alpha=0.9,
-		)
-	ax2.set_xlabel("latent dim 1")
-	ax2.set_ylabel("latent dim 2")
+	def auroc_from_samples(x_pos: np.ndarray, x_neg: np.ndarray) -> float:
+		n_pos = int(len(x_pos))
+		n_neg = int(len(x_neg))
+		if n_pos == 0 or n_neg == 0:
+			return 0.5
+		vals = np.concatenate([x_pos, x_neg])
+		labels = np.concatenate([np.ones(n_pos, dtype=int), np.zeros(n_neg, dtype=int)])
+		sort_idx = np.argsort(vals, kind="mergesort")
+		sorted_vals = vals[sort_idx]
+		ranks = np.zeros_like(vals, dtype=float)
+		i = 0
+		while i < len(vals):
+			j = i
+			while j + 1 < len(vals) and sorted_vals[j + 1] == sorted_vals[i]:
+				j += 1
+			r = (i + 1 + j + 1) / 2.0
+			ranks[sort_idx[i:j + 1]] = r
+			i = j + 1
+		pos_ranks = ranks[labels == 1].sum()
+		U = pos_ranks - n_pos * (n_pos + 1) / 2.0
+		auc = U / (n_pos * n_neg)
+		return float(auc)
+	def center_with_anchor(mu: np.ndarray | None, anchor: np.ndarray | None) -> np.ndarray | None:
+		if mu is None or mu.shape[0] == 0:
+			return mu
+		if anchor is None:
+			return mu
+		anchor_arr = np.asarray(anchor)
+		anchor_arr = np.squeeze(anchor_arr)
+		if anchor_arr.ndim == 1:
+			anchor_arr = anchor_arr[None, :]
+		return mu - anchor_arr
+	def anchor_from_mu(mu: np.ndarray | None) -> np.ndarray | None:
+		if mu is None or mu.shape[0] == 0:
+			return None
+		if base_idx.size == 0:
+			return None
+		return mu[base_idx, :].mean(axis=0, keepdims=True)
+
+	# Condition mean trajectories in the shared latent space (optional)
+	press_mask_b = press_mask.astype(bool) if press_mask is not None else None
+	mu_press_c = None
+	mu_nopress_c = None
+	mu_sorted = None
+	if press_mask_b is not None and press_mask_b.shape[0] == lat_mu_all.shape[0]:
+		mu_sorted = lat_mu_all[..., order]  # (ntrials, T, d_fit)
+		shared_anchor = None
+		if CENTER_BASELINE_SHARED and base_idx.size > 0:
+			shared_anchor = mu_sorted[:, base_idx, :].mean(axis=(0, 1), keepdims=False)[None, :]  # (1, d_fit)
+		if int(press_mask_b.sum()) >= 1:
+			mu_press = mu_sorted[press_mask_b, :, :].mean(axis=0)  # (T, d_fit)
+			anchor = shared_anchor if shared_anchor is not None else anchor_from_mu(mu_press)
+			mu_press_c = center_with_anchor(mu_press, anchor)
+		if int((~press_mask_b).sum()) >= 1:
+			mu_nopress = mu_sorted[~press_mask_b, :, :].mean(axis=0)
+			anchor = shared_anchor if shared_anchor is not None else anchor_from_mu(mu_nopress)
+			mu_nopress_c = center_with_anchor(mu_nopress, anchor)
+
+	# Compute a decision axis in latent space (press vs no-press) and save diagnostics.
+	dec_u = None
+	dec_b = 0.0
+	if DO_DECISION_AXIS and mu_sorted is not None and press_mask_b is not None:
+		ep = epoch_mask(DECISION_AXIS_EPOCH)
+		if int(ep.sum()) >= 1 and int(press_mask_b.sum()) >= 2 and int((~press_mask_b).sum()) >= 2:
+			F = mu_sorted[:, ep, :].mean(axis=1)  # (ntrials, d_fit)
+			F1 = F[press_mask_b, :]
+			F0 = F[~press_mask_b, :]
+			m1 = F1.mean(axis=0)
+			m0 = F0.mean(axis=0)
+			Xc = F - F.mean(axis=0, keepdims=True)
+			S = (Xc.T @ Xc) / max(float(Xc.shape[0] - 1), 1.0)
+			S = S + float(DECISION_AXIS_RIDGE) * np.eye(S.shape[0])
+			try:
+				w = np.linalg.solve(S, (m1 - m0))
+			except np.linalg.LinAlgError:
+				w = (m1 - m0)
+			wn = float(np.linalg.norm(w))
+			if wn > 0:
+				dec_u = (w / wn).astype(float)
+				dec_b = float(-0.5 * (m1 + m0).dot(dec_u))
+
+	if dec_u is not None and mu_sorted is not None and press_mask_b is not None:
+		proj = mu_sorted @ dec_u  # (ntrials, T)
+		p1 = proj[press_mask_b, :]
+		p0 = proj[~press_mask_b, :]
+		mu1 = p1.mean(axis=0)
+		mu0 = p0.mean(axis=0)
+		auc_t = np.full((T,), 0.5, dtype=float)
+		for ti in range(T):
+			auc_t[ti] = auroc_from_samples(p1[:, ti], p0[:, ti])
+		figd, (axd1, axd2) = plt.subplots(2, 1, figsize=(7, 6), constrained_layout=True, sharex=True)
+		axd1.plot(t_sec[tplot], mu1[tplot], color="green", lw=1.8, label="press")
+		axd1.plot(t_sec[tplot], mu0[tplot], color="magenta", lw=1.8, label="no-press")
+		axd1.axhline(dec_b, color="#777777", lw=1.0, linestyle="--")
+		axd1.set_ylabel("decision-axis projection")
+		axd1.legend(frameon=False)
+		axd1.spines["top"].set_visible(False)
+		axd1.spines["right"].set_visible(False)
+		axd2.plot(t_sec[tplot], auc_t[tplot], color="#111111", lw=1.6)
+		axd2.axhline(0.5, color="#999999", lw=1.0)
+		axd2.set_ylim(0.0, 1.0)
+		axd2.set_xlabel("time (s) from cue onset")
+		axd2.set_ylabel("auROC")
+		axd2.spines["top"].set_visible(False)
+		axd2.spines["right"].set_visible(False)
+		outd = out_dir / f"{stem}_bgpfa_decision_axis.png"
+		figd.savefig(outd, dpi=200)
+		print("saved:", outd)
+		plt.close(figd)
+
+	# Also save a 2D latent plot: decision axis (x) vs latent dim 1 (y)
+	# using condition mean trajectories when available.
+	if dec_u is not None and mu_press_c is not None and mu_nopress_c is not None:
+		Pdec = (mu_press_c @ dec_u).astype(float)  # (T,)
+		Ndec = (mu_nopress_c @ dec_u).astype(float)
+		Plat1 = mu_press_c[:, 0].astype(float)
+		Nlat1 = mu_nopress_c[:, 0].astype(float)
+		figx, axx = plt.subplots(figsize=(6, 5), constrained_layout=True)
+		axx.scatter(Pdec[tplot], Plat1[tplot], c=tplot, cmap="coolwarm", s=50, edgecolors="none")
+		axx.scatter(Ndec[tplot], Nlat1[tplot], c=tplot, cmap="coolwarm", s=50, edgecolors="none")
+		axx.plot(Pdec[tplot], Plat1[tplot], color="green", linewidth=1.6, alpha=0.95)
+		axx.plot(Ndec[tplot], Nlat1[tplot], color="magenta", linewidth=1.6, alpha=0.95)
+		# Decision boundary in decision-axis coordinate
+		axx.axvline(dec_b, color="#777777", lw=1.0, linestyle="--")
+		for idx in tplot:
+			axx.annotate(
+				f"{t_sec[idx]:.2f}",
+				(Pdec[idx], Plat1[idx]),
+				textcoords="offset points",
+				xytext=(2, 2),
+				ha="left",
+				va="bottom",
+				fontsize=6,
+				color="#111111",
+				alpha=0.75,
+			)
+		axx.set_xlabel("decision axis")
+		axx.set_ylabel("latent dim 1")
+		axx.set_xticks([])
+		axx.set_yticks([])
+		axx.spines["top"].set_visible(False)
+		axx.spines["right"].set_visible(False)
+		outx = out_dir / f"{stem}_bgpfa_decision_vs_lat1.png"
+		figx.savefig(outx, dpi=200)
+		print("saved:", outx)
+		plt.close(figx)
+	fig2, ax2 = plt.subplots(figsize=(6, 5), constrained_layout=True)
+	if mu_press_c is None and mu_nopress_c is None:
+		ax2.scatter(X[tplot, 0], X[tplot, 1], c=tplot, cmap="coolwarm", s=50, edgecolors="none")
+		# Tiny timestamp label on every dot
+		for idx in tplot:
+			ax2.annotate(
+				f"{t_sec[idx]:.2f}",
+				(X[idx, 0], X[idx, 1]),
+				textcoords="offset points",
+				xytext=(2, 2),
+				ha="left",
+				va="bottom",
+				fontsize=6,
+				color="#111111",
+				alpha=0.9,
+			)
+	else:
+		# Overlay condition mean trajectories; keep dot colors time-coded for both.
+		# If a decision axis is available, use: X = decision axis, Y = latent dim 1.
+		use_decision_xy = (dec_u is not None)
+		if use_decision_xy:
+			P_x = (mu_press_c @ dec_u) if mu_press_c is not None else None
+			P_y = mu_press_c[:, 0] if mu_press_c is not None else None
+			N_x = (mu_nopress_c @ dec_u) if mu_nopress_c is not None else None
+			N_y = mu_nopress_c[:, 0] if mu_nopress_c is not None else None
+		else:
+			P_x = mu_press_c[:, 0] if mu_press_c is not None else None
+			P_y = mu_press_c[:, 1] if mu_press_c is not None else None
+			N_x = mu_nopress_c[:, 0] if mu_nopress_c is not None else None
+			N_y = mu_nopress_c[:, 1] if mu_nopress_c is not None else None
+
+		if mu_press_c is not None:
+			ax2.scatter(P_x[tplot], P_y[tplot], c=tplot, cmap="coolwarm", s=50, edgecolors="none")
+			ax2.plot(P_x[tplot], P_y[tplot], color="green", linewidth=1.6, alpha=0.95)
+			for idx in tplot:
+				ax2.annotate(
+					f"{t_sec[idx]:.2f}",
+					(float(P_x[idx]), float(P_y[idx])),
+					textcoords="offset points",
+					xytext=(2, 2),
+					ha="left",
+					va="bottom",
+					fontsize=6,
+					color="#111111",
+					alpha=0.85,
+				)
+		if mu_nopress_c is not None:
+			ax2.scatter(N_x[tplot], N_y[tplot], c=tplot, cmap="coolwarm", s=50, edgecolors="none")
+			ax2.plot(N_x[tplot], N_y[tplot], color="magenta", linewidth=1.6, alpha=0.95)
+			for idx in tplot:
+				ax2.annotate(
+					f"{t_sec[idx]:.2f}",
+					(float(N_x[idx]), float(N_y[idx])),
+					textcoords="offset points",
+					xytext=(2, 2),
+					ha="left",
+					va="bottom",
+					fontsize=6,
+					color="#444444",
+					alpha=0.75,
+				)
+		if use_decision_xy:
+			ax2.axvline(dec_b, color="#777777", lw=1.0, linestyle="--")
+	ax2.set_xlabel("decision axis" if dec_u is not None and (mu_press_c is not None or mu_nopress_c is not None) else "latent dim 1")
+	ax2.set_ylabel("latent dim 1" if dec_u is not None and (mu_press_c is not None or mu_nopress_c is not None) else "latent dim 2")
 	ax2.set_xticks([])
 	ax2.set_yticks([])
 	ax2.spines["top"].set_visible(False)
@@ -462,74 +687,169 @@ def fit_bgpfa_and_plots(
 	print("saved:", out2)
 	plt.close(fig2)
 
-	# If the fit included both DS+ and DS− trials, save a contrast plot in the same latent space.
-	# Baseline alignment: subtract each condition's baseline mean (t < 0) so both start aligned.
-	if FIT_BOTH_TRIAL_TYPES and trial_type_per_trial and len(trial_type_per_trial) == ntrials:
-		lat_sorted = lat_mu_all[..., order]  # (ntrials, T, d_fit)
-		baseline_idx = np.where(t_sec < 0.0)[0]
-		idx_plus = [i for i, tt in enumerate(trial_type_per_trial) if int(tt) == 1]
-		idx_minus = [i for i, tt in enumerate(trial_type_per_trial) if int(tt) == 0]
-		if idx_plus and idx_minus:
-			Xp = lat_sorted[idx_plus, :, :2].mean(axis=0)  # (T, 2)
-			Xm = lat_sorted[idx_minus, :, :2].mean(axis=0)  # (T, 2)
-			bp = Xp[baseline_idx].mean(axis=0) if baseline_idx.size else Xp[tplot[0]]
-			bm = Xm[baseline_idx].mean(axis=0) if baseline_idx.size else Xm[tplot[0]]
-			Xp0 = Xp - bp
-			Xm0 = Xm - bm
-
-			figc, axc = plt.subplots(figsize=(6, 5), constrained_layout=True)
-			axc.plot(Xp0[tplot, 0], Xp0[tplot, 1], color="#111111", lw=1.8, label="DS+")
-			axc.plot(Xm0[tplot, 0], Xm0[tplot, 1], color="#666666", lw=1.8, linestyle="--", label="DS−")
-			# Mark cue onset (t=0) point for each curve
-			zero_idx = int(np.argmin(np.abs(t_sec - 0.0)))
-			axc.scatter([Xp0[zero_idx, 0]], [Xp0[zero_idx, 1]], color="#111111", s=30)
-			axc.scatter([Xm0[zero_idx, 0]], [Xm0[zero_idx, 1]], color="#666666", s=30)
-			axc.set_xlabel("latent dim 1 (baseline-centered)")
-			axc.set_ylabel("latent dim 2 (baseline-centered)")
-			axc.set_xticks([])
-			axc.set_yticks([])
-			axc.spines["top"].set_visible(False)
-			axc.spines["right"].set_visible(False)
-			axc.legend(frameon=False)
-			outc = out_dir / f"{stem}_bgpfa_dsplus_vs_dsminus.png"
-			figc.savefig(outc, dpi=200)
-			print("saved:", outc)
-			plt.close(figc)
-		else:
-			print("DS+/DS− contrast plot skipped: need at least one DS+ trial and one DS− trial in the fit.")
-
 	# Interactive 3D widget: top-3 ARD-ranked latents.
 	# This is shown (not saved) and is opened only after the 2D plot has been saved.
 	if SHOW_3D_WIDGET:
 		if X.shape[1] < 3:
 			print("3D widget skipped: need at least 3 latent dimensions.")
 			return
+		# Condition mean trajectories in the shared latent space
+		press_mask = press_mask.astype(bool)
+		if press_mask.shape[0] != lat_mu_all.shape[0]:
+			print("3D widget: press/no-press labels missing or mismatched; showing trial 0 only.")
+			mu_press = None
+			mu_nopress = None
+		else:
+			mu_sorted = lat_mu_all[..., order]  # (ntrials, T, d_fit)
+			shared_anchor_3 = None
+			if CENTER_BASELINE_SHARED and base_idx.size > 0:
+				shared_anchor_3 = mu_sorted[:, base_idx, :].mean(axis=(0, 1), keepdims=False)[None, :]  # (1, d_fit)
+			if int(press_mask.sum()) >= 1:
+				mu_press = mu_sorted[press_mask, :, :].mean(axis=0)  # (T, d_fit)
+			else:
+				mu_press = None
+			if int((~press_mask).sum()) >= 1:
+				mu_nopress = mu_sorted[~press_mask, :, :].mean(axis=0)
+			else:
+				mu_nopress = None
+		if CENTER_BASELINE_SHARED:
+			mu_press_c = center_with_anchor(mu_press, shared_anchor_3) if mu_press is not None else None
+			mu_nopress_c = center_with_anchor(mu_nopress, shared_anchor_3) if mu_nopress is not None else None
+		else:
+			mu_press_c = center_with_anchor(mu_press, anchor_from_mu(mu_press)) if mu_press is not None else None
+			mu_nopress_c = center_with_anchor(mu_nopress, anchor_from_mu(mu_nopress)) if mu_nopress is not None else None
+
+		# 3D basis: decision axis + orthogonal completion (or fall back to top-3 latents)
+		if dec_u is not None:
+			# Prefer axes: [decision axis, latent dim 1, latent dim 2] (in the ARD-sorted basis)
+			e1 = dec_u.astype(float)
+			e1n = float(np.linalg.norm(e1))
+			if e1n == 0:
+				e1 = np.zeros((D_FIT,), dtype=float)
+				e1[0] = 1.0
+			else:
+				e1 = e1 / e1n
+			e2 = np.zeros((D_FIT,), dtype=float)
+			e2[0] = 1.0
+			e3 = np.zeros((D_FIT,), dtype=float)
+			if D_FIT > 1:
+				e3[1] = 1.0
+			else:
+				e3[0] = 1.0
+			# Gram-Schmidt
+			v2 = e2 - float(e2.dot(e1)) * e1
+			v2n = float(np.linalg.norm(v2))
+			if v2n < 1e-8:
+				v2 = np.random.RandomState(0).normal(size=(D_FIT,)).astype(float)
+				v2 = v2 - float(v2.dot(e1)) * e1
+				v2n = float(np.linalg.norm(v2))
+			v2 = v2 / (v2n if v2n > 0 else 1.0)
+			v3 = e3 - float(e3.dot(e1)) * e1 - float(e3.dot(v2)) * v2
+			v3n = float(np.linalg.norm(v3))
+			if v3n < 1e-8:
+				v3 = np.random.RandomState(1).normal(size=(D_FIT,)).astype(float)
+				v3 = v3 - float(v3.dot(e1)) * e1 - float(v3.dot(v2)) * v2
+				v3n = float(np.linalg.norm(v3))
+			v3 = v3 / (v3n if v3n > 0 else 1.0)
+			B = np.stack([e1, v2, v3], axis=1)  # (d_fit, 3)
+		else:
+			B = np.eye(D_FIT, dtype=float)[:, :3]
+
 		fig3 = plt.figure(figsize=(7, 6), constrained_layout=True)
 		ax3 = fig3.add_subplot(111, projection="3d")
-		ax3.scatter(
-			X[tplot, 0],
-			X[tplot, 1],
-			X[tplot, 2],
-			c=tplot,
-			cmap="coolwarm",
-			s=28,
-			depthshade=False,
-			edgecolors="none",
-		)
-		for idx in tplot:
-			ax3.text(
-				float(X[idx, 0]),
-				float(X[idx, 1]),
-				float(X[idx, 2]),
-				f"{t_sec[idx]:.2f}",
-				fontsize=7,
-				color="#111111",
-				alpha=0.9,
+
+		# Plot condition means if available; otherwise fall back to trial 0
+		if mu_press_c is None and mu_nopress_c is None:
+			X3 = X @ B  # (T, 3)
+			ax3.scatter(
+				X3[tplot, 0],
+				X3[tplot, 1],
+				X3[tplot, 2],
+				c=tplot,
+				cmap="coolwarm",
+				s=28,
+				depthshade=False,
+				edgecolors="none",
 			)
-		ax3.set_xlabel("latent dim 1")
-		ax3.set_ylabel("latent dim 2")
-		ax3.set_zlabel("latent dim 3")
-		ax3.set_title("bGPFA latent trajectory (top-3 dims)")
+			for idx in tplot:
+				ax3.text(
+					float(X3[idx, 0]),
+					float(X3[idx, 1]),
+					float(X3[idx, 2]),
+					f"{t_sec[idx]:.2f}",
+					fontsize=7,
+					color="#111111",
+					alpha=0.9,
+				)
+		else:
+			P3 = (mu_press_c @ B) if mu_press_c is not None else None
+			N3 = (mu_nopress_c @ B) if mu_nopress_c is not None else None
+			if mu_press_c is not None:
+				ax3.scatter(
+					P3[tplot, 0],
+					P3[tplot, 1],
+					P3[tplot, 2],
+					c=tplot,
+					cmap="coolwarm",
+					s=30,
+					depthshade=False,
+					edgecolors="none",
+				)
+				for idx in tplot:
+					ax3.text(
+						float(P3[idx, 0]),
+						float(P3[idx, 1]),
+						float(P3[idx, 2]),
+						f"{t_sec[idx]:.2f}",
+						fontsize=7,
+						color="#111111",
+						alpha=0.85,
+					)
+			if mu_nopress_c is not None:
+				ax3.scatter(
+					N3[tplot, 0],
+					N3[tplot, 1],
+					N3[tplot, 2],
+					c=tplot,
+					cmap="coolwarm",
+					s=30,
+					depthshade=False,
+					edgecolors="none",
+				)
+				for idx in tplot:
+					ax3.text(
+						float(N3[idx, 0]),
+						float(N3[idx, 1]),
+						float(N3[idx, 2]),
+						f"{t_sec[idx]:.2f}",
+						fontsize=7,
+						color="#444444",
+						alpha=0.75,
+					)
+
+			# Overlay condition trajectories as lines (press=green, no-press=magenta)
+			if mu_press_c is not None:
+				ax3.plot(
+					P3[tplot, 0],
+					P3[tplot, 1],
+					P3[tplot, 2],
+					color="green",
+					linewidth=1.6,
+					alpha=0.95,
+				)
+			if mu_nopress_c is not None:
+				ax3.plot(
+					N3[tplot, 0],
+					N3[tplot, 1],
+					N3[tplot, 2],
+					color="magenta",
+					linewidth=1.6,
+					alpha=0.95,
+				)
+		ax3.set_xlabel("decision axis" if dec_u is not None else "latent dim 1")
+		ax3.set_ylabel("latent dim 1 (orth)" if dec_u is not None else "latent dim 2")
+		ax3.set_zlabel("latent dim 2" if dec_u is not None else "latent dim 3")
+		ax3.set_title("bGPFA latent trajectories (press vs no-press; decision axis view)")
 		# Keep it clean like the 2D plot
 		ax3.set_xticks([])
 		ax3.set_yticks([])
