@@ -48,7 +48,7 @@ TIME_START_SEC = -1.0  # time of bin_1 relative to cue onset
 MODE: Literal["single_trial", "trial_range"] = "trial_range"
 
 # Selection
-RAT_ID = 5
+RAT_ID = 1
 TRIAL_NUM = 85  # used if MODE == "single_trial"
 TRIAL_MIN = 50  # used if MODE == "trial_range"
 TRIAL_MAX = 150
@@ -83,6 +83,33 @@ FA_N_COMPONENTS = 4  # fit up to this many FA dimensions (>=3)
 SHOW_FA_WIDGET = True
 FA_POINT_ALPHA = 0.5
 FA_POINT_SIZE = 6
+
+# Optional: fit bGPFA (mgplvm-pytorch) on the filtered/windowed tensor.
+# Uses a Gaussian likelihood with fixed per-cell sigma.
+DO_FIT_BGPFA = True
+
+# Optional: export diagnostic plots from Jensen & Kao tutorial.
+# 1) ARD scatter: log(s_d) vs latent mean scale.
+# 2) 2D mean trajectories: latent1 vs latent2 for press/no-press means.
+SAVE_BGPFA_ARD_NU_PLOT = True
+SAVE_BGPFA_MEAN_TRAJ_2D = True
+BGPFA_EXPORT_DPI = 220
+
+# bGPFA parameters
+D_FIT = 4  # upper bound on latent dimensionality (ARD will discard dims)
+ELL0_BINS = 200 / BIN_MS  # initial GP lengthscale (~200 ms), expressed in bins
+RHO = 2.0  # mgplvm rel_scale (initial latent prior scale)
+MAX_STEPS = 7000
+N_MC = 20
+LRATE = 3.0e-2
+PRINT_EVERY = 100
+
+# 3D visualization
+SHOW_BGPFA_WIDGET = True
+BGPFA_POINT_ALPHA = 0.18
+BGPFA_POINT_SIZE = 5
+BGPFA_PRESS_COLOR = "#2b6cb0"  # blue
+BGPFA_NOPRESS_COLOR = "#d53f8c"  # pink
 
 
 # -------------------- Config + schema --------------------
@@ -309,6 +336,363 @@ def save_paired_heatmaps(
 	out_path.parent.mkdir(parents=True, exist_ok=True)
 	fig.savefig(out_path, dpi=200)
 	plt.close(fig)
+
+
+# -------------------- bGPFA (mgplvm-pytorch) --------------------
+
+
+def _bgpfa_import():
+	"""Import mgplvm + torch lazily, so the script still works without them."""
+	try:
+		import torch  # type: ignore
+		import mgplvm as mgp  # type: ignore
+		return torch, mgp
+	except Exception:
+		return None
+
+
+def fit_bgpfa(
+	Y_trials: np.ndarray,
+	*,
+	sigma_cells: np.ndarray,
+) -> tuple[object, np.ndarray, np.ndarray]:
+	"""Fit mgplvm bGPFA (Gaussian likelihood) and return model + latents.
+
+	Returns
+	-------
+	mod : fitted mgplvm model
+	lat_mu : (n_trials, T, d_fit) posterior mean latents
+	order : (d_fit,) indices sorting dims by decreasing ARD scale
+	"""
+	imp = _bgpfa_import()
+	if imp is None:
+		raise ImportError("mgplvm/torch not available (pip install mgplvm-pytorch)")
+	torch, mgp = imp
+
+	if Y_trials.ndim != 3:
+		raise ValueError("Y_trials must have shape (n_trials,n_cells,T)")
+	ntrials, n_cells, T = (int(Y_trials.shape[0]), int(Y_trials.shape[1]), int(Y_trials.shape[2]))
+	if ntrials < 2 or n_cells < 1 or T < 2:
+		raise ValueError("need >=2 trials, >=1 cell, >=2 time bins")
+
+	device = mgp.utils.get_device()
+	data = torch.tensor(Y_trials, dtype=torch.get_default_dtype()).to(device)
+	fit_ts = torch.tensor(np.arange(T), dtype=torch.get_default_dtype())[None, None, :].to(device)
+
+	sig = np.maximum(np.asarray(sigma_cells, dtype=float) * float(SIGMA_SCALE), 1e-3)
+	lik = mgp.likelihoods.Gaussian(
+		n_cells,
+		sigma=torch.tensor(sig, dtype=torch.get_default_dtype()),
+		learn_sigma=False,
+	)
+	manif = mgp.manifolds.Euclid(T, int(D_FIT))
+	var_dist = mgp.rdist.GP_circ(manif, T, ntrials, fit_ts, _scale=1, ell=float(ELL0_BINS))
+	lprior = mgp.lpriors.Null(manif)
+
+	mod = mgp.models.Lvgplvm(
+		n_cells,
+		T,
+		int(D_FIT),
+		ntrials,
+		var_dist,
+		lprior,
+		lik,
+		Y=Y_trials,
+		learn_scale=False,
+		ard=True,
+		rel_scale=float(RHO),
+	).to(device)
+
+	def cb(mod_cb, i, loss):
+		if int(i) % int(PRINT_EVERY) == 0:
+			sd = mod_cb.obs.dim_scale.detach().cpu().numpy().flatten().astype(float)
+			sd = np.log(np.maximum(sd, 1e-12))
+			sd = sd[np.argsort(-sd)]
+			print("iter:", int(i), "loss:", float(loss), "log scales:", np.round(sd[: min(6, sd.size)], 2))
+
+	train_ps = mgp.crossval.training_params(
+		max_steps=int(MAX_STEPS),
+		n_mc=int(N_MC),
+		lrate=float(LRATE),
+		callback=cb,
+		print_every=np.nan,
+	)
+	_ = mgp.crossval.train_model(mod, data, train_ps)
+
+	lat_mu = mod.lat_dist.lat_mu.detach().cpu().numpy().astype(float)  # (n_trials,T,d_fit)
+	dim_scales = mod.obs.dim_scale.detach().cpu().numpy().flatten().astype(float)
+	order = np.argsort(-dim_scales)
+	return mod, lat_mu, order.astype(int)
+
+
+def plot_bgpfa_logsd_vs_latent_mean_scale(
+	mod: object,
+	*,
+	title: str = "bGPFA ARD diagnostic",
+	out_path: Path | None = None,
+	dpi: int = 220,
+) -> None:
+	"""Replicate the Jensen & Kao diagnostic: log(s_d) vs latent mean scale.
+
+	- x-axis: log prior ARD scales s_d (from `mod.obs.dim_scale`)
+	- y-axis: magnitude of variational latent mean (defaults to `mod.lat_dist.nu` if present,
+	  otherwise falls back to `mod.lat_dist.lat_mu`)
+
+	This is a quick way to see which dimensions are informative (top-right) vs discarded.
+	"""
+	try:
+		dim_scales = mod.obs.dim_scale.detach().cpu().numpy().flatten().astype(float)
+	except Exception as e:
+		print("ARD diagnostic skipped: could not read mod.obs.dim_scale (", e, ")")
+		return
+
+	# Prefer `nu` (used in the tutorial) if available; otherwise use posterior mean latents.
+	lat = None
+	try:
+		lat = mod.lat_dist.nu.detach().cpu().numpy().astype(float)
+	except Exception:
+		try:
+			lat = mod.lat_dist.lat_mu.detach().cpu().numpy().astype(float)
+		except Exception as e:
+			print("ARD diagnostic skipped: could not read mod.lat_dist.nu or lat_mu (", e, ")")
+			return
+
+	# Compute per-dimension magnitude by averaging across trials and time.
+	# Expected shapes:
+	# - nu:    (n_trials, d_fit, T)  (common)
+	# - lat_mu:(n_trials, T, d_fit)  (what we already use elsewhere)
+	if lat.ndim != 3:
+		print("ARD diagnostic skipped: unexpected latent shape", lat.shape)
+		return
+
+	# Heuristic: pick the axis that matches d_fit == len(dim_scales).
+	D = int(dim_scales.size)
+	if D < 1:
+		print("ARD diagnostic skipped: empty dim_scales")
+		return
+	axis_candidates = [i for i, s in enumerate(lat.shape) if int(s) == D]
+	if not axis_candidates:
+		# Fallback: assume last axis is D (lat_mu convention)
+		d_axis = 2
+	else:
+		d_axis = int(axis_candidates[0])
+
+	# Move dimension axis to 1 => (n_trials, D, Tlike)
+	if d_axis == 1:
+		lat_d = lat
+	elif d_axis == 2:
+		lat_d = np.transpose(lat, (0, 2, 1))
+	else:
+		lat_d = np.transpose(lat, (1, 0, 2))
+	# Now compute magnitude across trials and time.
+	nus = np.sqrt(np.mean(lat_d**2, axis=(0, 2))).astype(float)  # (D,)
+
+	log_sd = np.log(np.maximum(dim_scales, 1e-12)).astype(float)
+	finite = np.isfinite(log_sd) & np.isfinite(nus)
+	if int(np.sum(finite)) < 1:
+		print("ARD diagnostic skipped: no finite points to plot")
+		return
+
+	fig, ax = plt.subplots(figsize=(6.2, 4.6), constrained_layout=True)
+	ax.scatter(log_sd[finite], nus[finite], c="k", marker="x", s=60)
+	ax.set_xlabel("log(s_d)")
+	ax.set_ylabel("latent mean scale")
+	ax.set_title(str(title))
+	# Make sure tiny values still show up.
+	ymax = float(np.nanmax(nus[finite]))
+	if np.isfinite(ymax) and ymax >= 0:
+		ax.set_ylim(bottom=0.0, top=max(1e-12, ymax * 1.05))
+	if out_path is not None:
+		out_path = Path(out_path)
+		out_path.parent.mkdir(parents=True, exist_ok=True)
+		fig.savefig(out_path, dpi=int(dpi))
+		plt.close(fig)
+		print("saved:", out_path)
+		return
+	plt.show()
+
+
+def save_bgpfa_mean_trajectories_2d(
+	*,
+	mu_press: np.ndarray | None,
+	mu_nopress: np.ndarray | None,
+	order: np.ndarray,
+	t_sec: np.ndarray,
+	out_path: Path,
+	title: str,
+	press_color: str,
+	nopress_color: str,
+	dpi: int = 220,
+) -> None:
+	"""Export a 2D plot of the condition-mean trajectories in latent1 vs latent2."""
+	idx = np.asarray(order, dtype=int)[:2] if int(np.asarray(order).size) >= 2 else np.array([0, 1], dtype=int)
+	if int(idx.size) != 2:
+		print("mean traj 2D skipped: need >=2 dims")
+		return
+	use_time = int(np.asarray(t_sec).size) == (int(mu_press.shape[0]) if mu_press is not None else int(mu_nopress.shape[0]) if mu_nopress is not None else 0)
+	if (mu_press is None) and (mu_nopress is None):
+		print("mean traj 2D skipped: both means are None")
+		return
+
+	tt = np.asarray(t_sec, dtype=float)
+	norm = plt.Normalize(float(tt.min()), float(tt.max())) if (use_time and tt.size > 1) else None
+
+	fig, ax = plt.subplots(figsize=(6.4, 5.2), constrained_layout=True)
+	ax.set_title(str(title))
+	ax.set_xlabel("latent dim 1")
+	ax.set_ylabel("latent dim 2")
+	ax.set_xticks([])
+	ax.set_yticks([])
+	for s in ["top", "right"]:
+		ax.spines[s].set_visible(False)
+
+	sc_for_cbar = None
+
+	def _plot(mu: np.ndarray | None, line_color: str, label: str):
+		nonlocal sc_for_cbar
+		if mu is None:
+			return
+		m = np.asarray(mu, dtype=float)[:, idx]
+		ax.plot(m[:, 0], m[:, 1], color=str(line_color), linewidth=1.4, label=str(label))
+		if norm is not None and use_time:
+			sc = ax.scatter(
+				m[:, 0],
+				m[:, 1],
+				c=tt,
+				cmap="viridis",
+				norm=norm,
+				s=22,
+				alpha=0.95,
+				linewidths=0,
+			)
+			# Keep a single mappable for colorbar.
+			if sc_for_cbar is None:
+				sc_for_cbar = sc
+
+	_plot(mu_press, press_color, "press")
+	_plot(mu_nopress, nopress_color, "no_press")
+	if (mu_press is not None) or (mu_nopress is not None):
+		ax.legend(frameon=False)
+	if sc_for_cbar is not None:
+		cbar = fig.colorbar(sc_for_cbar, ax=ax, fraction=0.05, pad=0.02)
+		cbar.set_label("time (s)")
+		lo, hi = float(tt.min()), float(tt.max())
+		cand = np.array([-1.0, 0.0, 0.5, 1.0, 2.0, 3.0, 3.5, 4.0], dtype=float)
+		ticks = cand[(cand >= lo - 1e-9) & (cand <= hi + 1e-9)]
+		if ticks.size >= 2:
+			cbar.set_ticks(ticks.tolist())
+
+	out_path = Path(out_path)
+	out_path.parent.mkdir(parents=True, exist_ok=True)
+	fig.savefig(out_path, dpi=int(dpi))
+	plt.close(fig)
+	print("saved:", out_path)
+
+
+def condition_mean_trajectories(
+	lat_mu: np.ndarray,
+	*,
+	press_mask: np.ndarray,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+	"""Compute press/no-press mean latent trajectories.
+
+	Returns (mu_press, mu_nopress) each with shape (T,d_fit), or None if missing.
+	"""
+	pm = np.asarray(press_mask, dtype=bool)
+	if lat_mu.ndim != 3 or int(pm.size) != int(lat_mu.shape[0]):
+		raise ValueError("press_mask must match n_trials")
+	mu_press = np.mean(lat_mu[pm, ...], axis=0) if int(np.sum(pm)) > 0 else None
+	mu_nopress = np.mean(lat_mu[~pm, ...], axis=0) if int(np.sum(~pm)) > 0 else None
+	return mu_press, mu_nopress
+
+
+def show_bgpfa_3d_widget(
+	lat_mu: np.ndarray,
+	*,
+	order: np.ndarray,
+	t_sec: np.ndarray,
+	mu_press: np.ndarray | None,
+	mu_nopress: np.ndarray | None,
+	title: str,
+) -> None:
+	"""3D widget: grayscale latent point cloud + condition mean trajectories.
+
+	- Point cloud: all (trial,time) posterior-mean latent points, shown in grayscale.
+	- Condition means: press/no-press mean trajectories shown as thin blue/pink lines,
+	  with viridis-colored points indicating time (with a time colorbar).
+	"""
+	ntrials, T, dfit = (int(lat_mu.shape[0]), int(lat_mu.shape[1]), int(lat_mu.shape[2]))
+	if dfit < 3:
+		print("bGPFA widget: need >=3 latents; got", dfit)
+		return
+	idx = order[:3] if int(order.size) >= 3 else np.arange(3, dtype=int)
+	X = lat_mu[:, :, idx].reshape(ntrials * T, 3)
+	tt = np.asarray(t_sec, dtype=float)
+	use_time = int(tt.size) == int(T)
+	norm = plt.Normalize(float(tt.min()), float(tt.max())) if use_time else None
+
+	try:
+		from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+	except Exception:
+		pass
+
+	fig = plt.figure(figsize=(7.6, 5.8))
+	ax = fig.add_subplot(111, projection="3d")
+	ax.scatter(
+		X[:, 0],
+		X[:, 1],
+		X[:, 2],
+		c="0.45",
+		s=float(BGPFA_POINT_SIZE),
+		alpha=float(BGPFA_POINT_ALPHA),
+		linewidths=0,
+	)
+
+	def _plot_mu(mu: np.ndarray | None, color: str, label: str):
+		if mu is None:
+			return None
+		m = mu[:, idx]
+		ax.plot(m[:, 0], m[:, 1], m[:, 2], color=color, linewidth=1.4, label=label)
+		if use_time and norm is not None:
+			return ax.scatter(
+				m[:, 0],
+				m[:, 1],
+				m[:, 2],
+				c=tt,
+				cmap="viridis",
+				norm=norm,
+				s=22,
+				alpha=0.95,
+				linewidths=0,
+			)
+		return None
+
+	sc = _plot_mu(mu_press, str(BGPFA_PRESS_COLOR), "press")
+	if sc is None:
+		sc = _plot_mu(mu_nopress, str(BGPFA_NOPRESS_COLOR), "no_press")
+	else:
+		_plot_mu(mu_nopress, str(BGPFA_NOPRESS_COLOR), "no_press")
+
+	if sc is not None:
+		cbar = fig.colorbar(sc, ax=ax, fraction=0.035, pad=0.03)
+		cbar.set_label("time (s)")
+		# Keep ticks reasonably sparse.
+		lo, hi = float(tt.min()), float(tt.max())
+		cand = np.array([-1.0, 0.0, 0.5, 1.0, 2.0, 3.0, 3.5, 4.0], dtype=float)
+		ticks = cand[(cand >= lo - 1e-9) & (cand <= hi + 1e-9)]
+		if ticks.size >= 2:
+			cbar.set_ticks(ticks.tolist())
+
+	ax.set_title(title)
+	ax.set_xlabel("latent dim 1")
+	ax.set_ylabel("latent dim 2")
+	ax.set_zlabel("latent dim 3")
+	ax.set_xticks([])
+	ax.set_yticks([])
+	ax.set_zticks([])
+	if mu_press is not None or mu_nopress is not None:
+		ax.legend(frameon=False)
+	plt.show()
 
 
 # -------------------- Factor analysis (optional baseline) --------------------
@@ -609,9 +993,10 @@ def main() -> None:
 			f"(agg={SIGMA_AGG})",
 		)
 
+		out_dir = args[0].parent / "bgpfa_range_trial"
+		stem = f"{args[0].stem}_rat{int(RAT_ID)}_trials{int(TRIAL_MIN)}-{int(TRIAL_MAX)}_{str(DS_TRIAL_TYPE).lower()}"
+
 		if SAVE_PAIRED_HEATMAPS:
-			out_dir = args[0].parent / "bgpfa_avg_trial"
-			stem = f"{args[0].stem}_rat{int(RAT_ID)}_trials{int(TRIAL_MIN)}-{int(TRIAL_MAX)}_{str(DS_TRIAL_TYPE).lower()}"
 			out_path = out_dir / f"{stem}_mean_and_sigma.png"
 			save_paired_heatmaps(
 				Y_mean=Y_mean,
@@ -622,6 +1007,46 @@ def main() -> None:
 				title_right="Trial-to-trial σ(t)",
 			)
 			print("saved:", out_path)
+
+		# Optional: bGPFA fit + 3D latent widget with condition means.
+		if bool(DO_FIT_BGPFA):
+			try:
+				print(
+					f"bGPFA: fitting on trials={int(Yw.shape[0])}, cells={int(Yw.shape[1])}, T={int(Yw.shape[2])} "
+					f"| d_fit={int(D_FIT)} | n_mc={int(N_MC)} | steps={int(MAX_STEPS)}"
+				)
+				mod, lat_mu, order = fit_bgpfa(Yw, sigma_cells=sigma_cells)
+				if bool(SAVE_BGPFA_ARD_NU_PLOT):
+					plot_bgpfa_logsd_vs_latent_mean_scale(
+						mod,
+						title=f"bGPFA ARD diagnostic (rat {int(RAT_ID)})",
+						out_path=(out_dir / f"{stem}_bgpfa_ard_logsd_vs_nu.png"),
+						dpi=int(BGPFA_EXPORT_DPI),
+					)
+				mu_press, mu_nopress = condition_mean_trajectories(lat_mu, press_mask=press_mask)
+				if bool(SAVE_BGPFA_MEAN_TRAJ_2D):
+					save_bgpfa_mean_trajectories_2d(
+						mu_press=mu_press,
+						mu_nopress=mu_nopress,
+						order=order,
+						t_sec=tw,
+						out_path=(out_dir / f"{stem}_bgpfa_mean_traj_lat1_vs_lat2.png"),
+						title=f"bGPFA mean trajectories (rat {int(RAT_ID)})",
+						press_color=str(BGPFA_PRESS_COLOR),
+						nopress_color=str(BGPFA_NOPRESS_COLOR),
+						dpi=int(BGPFA_EXPORT_DPI),
+					)
+				if bool(SHOW_BGPFA_WIDGET):
+					show_bgpfa_3d_widget(
+						lat_mu,
+						order=order,
+						t_sec=tw,
+						mu_press=mu_press,
+						mu_nopress=mu_nopress,
+						title=f"bGPFA latents (rat {int(RAT_ID)})",
+					)
+			except ImportError as e:
+				print("bGPFA skipped:", e)
 
 		# Optional: FA baseline + interactive 3D point cloud of the projected observations.
 		if bool(DO_FIT_FA):
