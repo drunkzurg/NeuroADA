@@ -12,6 +12,7 @@ Run:
 from __future__ import annotations
 
 import sys
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -26,17 +27,33 @@ import time
 
 # -------------------- User parameters --------------------
 
-RAT_ID = 10
+RAT_ID = 10  # which rat_id to analyze
 
 # Extinction trials (inclusive)
-TRIAL_MIN = 50
-TRIAL_MAX = 150
+TRIAL_MIN = 50  # first trial_num to include (inclusive)
+TRIAL_MAX = 150  # last trial_num to include (inclusive)
 
-# DS+ only (trial_type==1)
-DS_PLUS_ONLY = True
+# Which trials to include by trial_type column:
+# - "plus":  DS+ only (trial_type == 1)
+# - "minus": DS- only (trial_type == 0)
+# - "both":  include both DS+ and DS- trials
+DS_TRIAL_TYPE = "plus"
 
 # Data bins: 100 bins spanning -1..4 seconds (50 ms per bin)
-BIN_MS = 50
+BIN_MS = 50  # ms per time bin
+
+# Absolute time of bin_1 in seconds relative to cue onset.
+# (This project uses -1..4s with 100 bins by default.)
+TIME_START_SEC = -1.0
+
+# Optional: restrict the GPFA fit to a time window (seconds from cue onset).
+# Examples:
+# - Fit only baseline+early cue: FIT_TMIN_SEC=-1.0; FIT_TMAX_SEC=0.5
+# - Fit only cue period:        FIT_TMIN_SEC=0.0;  FIT_TMAX_SEC=3.0
+# Set either one to None to disable windowing.
+# FIT_TMIN_SEC: float | None = None
+FIT_TMIN_SEC= -1
+FIT_TMAX_SEC= 3.5
 
 # How to collapse trial-to-trial spread into a per-cell sigma for Gaussian likelihood.
 # - "mean": mean over time of std(trials)
@@ -45,30 +62,45 @@ SIGMA_AGG = "rms"
 
 # If True, estimate sigma from within-condition variability (press vs no-press)
 # and pool them, to avoid decision-related mean differences inflating sigma.
-SIGMA_WITHIN_CONDITION = True
+SIGMA_WITHIN_CONDITION = True  # estimate sigma within press/no-press then pool
 
 # Optional hybrid sigma: make baseline (-1..0s) noise common across conditions,
 # but estimate post-baseline noise from within-condition variability.
 # This can reduce apparent baseline differences driven by label imbalance.
-SIGMA_HYBRID_BASELINE_COMMON = True
+SIGMA_HYBRID_BASELINE_COMMON = True  # baseline (-1..0s) sigma pooled across all trials
 
 # Smoothness/overfitting knob: scale the fixed Gaussian sigma passed to the model.
 # Larger values encourage smoother latents (less bending) but can underfit.
-SIGMA_SCALE = 2
+SIGMA_SCALE = 1  # global multiplier on fixed sigma (bigger => smoother latents)
 
 # bGPFA fit parameters (mgplvm)
-DO_FIT_BGPFA = True
-D_FIT = 10
-ELL0_BINS = 200 / BIN_MS  # ~200 ms in bins
-RHO = 2.0
-MAX_STEPS = 600
-N_MC = 5
-LRATE = 7.5e-2
-PRINT_EVERY = 100
+DO_FIT_BGPFA = True  # if True, fit mgplvm model after saving heatmaps
+D_FIT = 5  # number of latent dimensions to fit
+ELL0_BINS = 200 / BIN_MS  # initial GP lengthscale, ~200 ms expressed in bins
+RHO = 2.0  # ARD relative scale (mgplvm rel_scale)
+MAX_STEPS = 3000  # training iterations
+N_MC = 50  # Monte Carlo samples per step
+LRATE = 3.0e-2  # optimizer learning rate
+PRINT_EVERY = 100  # callback print cadence
+
+# Early stopping (training halts when all 3 criteria stabilize):
+# 1) ELBO change small
+# 2) top latent log s_d stable
+# 3) reconstruction error stable (we use per-point negative log-likelihood = -lik)
+EARLY_STOP = True
+ES_MIN_STEPS = 800  # don't early-stop before this many iterations
+ES_CHECK_EVERY = 50  # evaluate stability every N iters
+ES_WINDOW = 10  # number of evaluations in the rolling window
+ES_EVAL_N_MC = 10  # MC samples used for the early-stop metrics (smaller=faster)
+ES_ELBO_RTOL = 2e-3  # relative tolerance for ELBO stability
+ES_ELBO_ATOL = 1e-4  # absolute tolerance for ELBO stability
+ES_TOP_SD_ATOL = 2e-3  # absolute tolerance for top log s_d stability
+ES_RECON_RTOL = 2e-3  # relative tolerance for recon (NLL) stability
+ES_RECON_ATOL = 1e-4  # absolute tolerance for recon (NLL) stability
 
 # Optional: show an interactive 3D latent trajectory (top-3 ARD dims)
 # Opens a pop-up window after the 2D PNG has been saved.
-SHOW_3D_WIDGET = True
+SHOW_3D_WIDGET = True  # if True, open an interactive 3D matplotlib window
 
 # If True, baseline-center press and no-press trajectories using a single shared
 # baseline anchor (computed from all trials), rather than centering each condition
@@ -77,9 +109,9 @@ CENTER_BASELINE_SHARED = True
 
 # Decision axis settings (press vs no-press)
 # This is computed from inferred latents after fitting and used to rotate the 3D view.
-DO_DECISION_AXIS = True
-DECISION_AXIS_EPOCH = "ToneS"  # one of: Baseline, ToneR, ToneS, Lever, Full
-DECISION_AXIS_RIDGE = 1e-2
+DO_DECISION_AXIS = False  # if True, compute an LDA-like axis separating press vs no-press
+DECISION_AXIS_EPOCH = "ToneR"  # epoch to learn the axis from: Baseline, ToneR, ToneS, Lever, Full
+DECISION_AXIS_RIDGE = 1e-2  # ridge (lambda) added to covariance for stability
 
 
 def load_df(csv_path: Path) -> pd.DataFrame:
@@ -94,6 +126,18 @@ def load_df(csv_path: Path) -> pd.DataFrame:
 	return pd.read_csv(csv_path, header=None, names=cols)
 
 
+def filter_by_trial_type(df: pd.DataFrame) -> pd.DataFrame:
+	"""Filter rows according to DS_TRIAL_TYPE."""
+	mode = str(DS_TRIAL_TYPE).strip().lower()
+	if mode in {"plus", "ds+", "+", "1"}:
+		return df[df["trial_type"] == 1]
+	if mode in {"minus", "ds-", "-", "0"}:
+		return df[df["trial_type"] == 0]
+	if mode in {"both", "all", "either"}:
+		return df
+	raise ValueError(f"Unknown DS_TRIAL_TYPE={DS_TRIAL_TYPE!r}; expected 'plus', 'minus', or 'both'.")
+
+
 def assign_cell_ids(df: pd.DataFrame) -> pd.DataFrame:
 	# Each 1–150 block per rat is treated as a distinct cell.
 	df = df.sort_index().copy()
@@ -106,8 +150,8 @@ def assign_cell_ids(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def time_axis() -> np.ndarray:
-	# -1..4 seconds inclusive of bins (100 bins, 50 ms)
-	return np.arange(100) * (BIN_MS / 1000.0) - 1.0
+	# -1..4 seconds inclusive of bins (100 bins, 50 ms), 20 bins for -1 to 0 
+	return np.arange(100) * (BIN_MS / 1000.0) + float(TIME_START_SEC)
 
 
 def epoch_markers_seconds() -> list[float]:
@@ -117,14 +161,13 @@ def epoch_markers_seconds() -> list[float]:
 	# ToneS: 0.5..3.0
 	# Lever: 3.0..3.4
 	# Analysis domain often shown to 3.5
-	return [0.0, 0.4, 0.5, 3.0, 3.4, 3.5]
+	return [0.0, 0.4, 0.5, 3.0, 3.4, 3.5, 3.5, 4.0]
 
 
 def compute_rat_extinction_mean(df: pd.DataFrame, rat_id: int) -> np.ndarray:
 	bin_cols = [f"bin_{i+1}" for i in range(100)]
 	use = df[(df["rat_id"] == rat_id) & (df["trial_num"] >= TRIAL_MIN) & (df["trial_num"] <= TRIAL_MAX)].copy()
-	if DS_PLUS_ONLY:
-		use = use[use["trial_type"] == 1]
+	use = filter_by_trial_type(use)
 	if use.empty:
 		return np.zeros((0, 100), dtype=float)
 	# Average per cell across the selected trials, keeping raw values.
@@ -132,13 +175,13 @@ def compute_rat_extinction_mean(df: pd.DataFrame, rat_id: int) -> np.ndarray:
 	return mat.to_numpy(dtype=float)
 
 
-def build_dsplus_trial_tensor(
+def build_trial_tensor(
 	df: pd.DataFrame,
 	rat_id: int,
 	trial_min: int,
 	trial_max: int,
 	) -> tuple[np.ndarray, list[int], list[int], np.ndarray]:
-	"""Return Y with shape (n_trials, n_cells, 100) for DS+ extinction trials.
+	"""Return Y with shape (n_trials, n_cells, 100) for extinction trials.
 
 	We prefer a complete rectangular tensor with no NaNs for mgplvm.
 	Strategy:
@@ -147,11 +190,11 @@ def build_dsplus_trial_tensor(
 	"""
 	bin_cols = [f"bin_{i+1}" for i in range(100)]
 	use = df[(df["rat_id"] == rat_id) & (df["trial_num"] >= trial_min) & (df["trial_num"] <= trial_max)].copy()
-	use = use[use["trial_type"] == 1] if DS_PLUS_ONLY else use
+	use = filter_by_trial_type(use)
 	if use.empty:
 		return np.zeros((0, 0, 100), dtype=float), [], [], np.zeros((0,), dtype=bool)
 
-	# Trial-level decision label (press vs no-press) for DS+ trials.
+	# Trial-level decision label (press vs no-press).
 	# We assume behavior is constant across rows for the same trial_num.
 	trial_behavior = use.groupby("trial_num")["behavior"].max()
 	press_by_trial = {int(tn): bool(v > 0) for tn, v in trial_behavior.items()}
@@ -198,6 +241,7 @@ def build_dsplus_trial_tensor(
 def estimate_sigma_from_trials(
 	Y_trials: np.ndarray,
 	press_mask: np.ndarray | None = None,
+	time_start_sec: float = TIME_START_SEC,
 ) -> tuple[np.ndarray, np.ndarray]:
 	"""Estimate per-cell sigma from trial-to-trial variability.
 
@@ -236,7 +280,7 @@ def estimate_sigma_from_trials(
 			# Optional hybrid: baseline noise pooled across all trials, post-baseline within-condition.
 			if SIGMA_HYBRID_BASELINE_COMMON:
 				_, _, T = Y_trials.shape
-				t_sec = -1.0 + np.arange(T) * (BIN_MS / 1000.0)
+				t_sec = float(time_start_sec) + np.arange(T) * (BIN_MS / 1000.0)
 				base_mask = t_sec < 0.0
 				if int(base_mask.sum()) >= 1:
 					sigma_t[:, base_mask] = sigma_t_all[:, base_mask]
@@ -294,10 +338,12 @@ def save_raw_activity_heatmap(csv_path: Path, rat_id: int):
 	plt.close(fig)
 
 	# Build trial tensor and estimate sigma for later Gaussian likelihood modeling
-	Y_trials, trial_nums, cell_ids, press_mask = build_dsplus_trial_tensor(df, rat_id, TRIAL_MIN, TRIAL_MAX)
+	Y_trials, trial_nums, cell_ids, press_mask = build_trial_tensor(df, rat_id, TRIAL_MIN, TRIAL_MAX)
 	if Y_trials.shape[0] >= 2 and Y_trials.shape[1] >= 1:
-		sigma_cells, sigma_t = estimate_sigma_from_trials(Y_trials, press_mask=press_mask)
-		print(f"DS+ extinction tensor: trials {len(trial_nums)}, cells {len(cell_ids)}, shape {tuple(Y_trials.shape)}")
+		sigma_cells, sigma_t = estimate_sigma_from_trials(Y_trials, press_mask=press_mask, time_start_sec=TIME_START_SEC)
+		print(
+			f"extinction tensor ({DS_TRIAL_TYPE}): trials {len(trial_nums)}, cells {len(cell_ids)}, shape {tuple(Y_trials.shape)}"
+		)
 		if len(trial_nums) > 0:
 			print(f"press trials: {int(press_mask.sum())}, no-press trials: {int((~press_mask).sum())}")
 		print(
@@ -338,15 +384,37 @@ def save_raw_activity_heatmap(csv_path: Path, rat_id: int):
 		plt.close(fig_s)
 
 		if DO_FIT_BGPFA:
+			# Optional fit-time windowing: slice the tensor (and re-estimate sigma) for the fit.
+			Y_fit = Y_trials
+			fit_time_start_sec = float(TIME_START_SEC)
+			if FIT_TMIN_SEC is not None or FIT_TMAX_SEC is not None:
+				Tfull = int(Y_trials.shape[-1])
+				t_full = float(TIME_START_SEC) + np.arange(Tfull) * (BIN_MS / 1000.0)
+				tmin = float(FIT_TMIN_SEC) if FIT_TMIN_SEC is not None else float(t_full[0])
+				tmax = float(FIT_TMAX_SEC) if FIT_TMAX_SEC is not None else float(t_full[-1])
+				idx = np.where((t_full >= tmin) & (t_full <= tmax))[0]
+				if idx.size >= 2:
+					Y_fit = Y_trials[:, :, idx]
+					fit_time_start_sec = float(t_full[int(idx[0])])
+					print(f"fit window: {tmin:.3f}..{tmax:.3f}s -> bins {int(idx[0])}..{int(idx[-1])} (T={int(len(idx))})")
+				else:
+					print("fit window requested but too few bins matched; fitting full window instead.")
+
+			sigma_cells_fit, _ = estimate_sigma_from_trials(
+				Y_fit,
+				press_mask=press_mask,
+				time_start_sec=fit_time_start_sec,
+			)
 			fit_bgpfa_and_plots(
-				Y_trials=Y_trials,
-				sigma_cells=sigma_cells,
+				Y_trials=Y_fit,
+				sigma_cells=sigma_cells_fit,
 				press_mask=press_mask,
 				out_dir=out_dir,
 				stem=f"{csv_path.stem}_rat{rat_id}",
+				time_start_sec=fit_time_start_sec,
 			)
 	else:
-		print("DS+ extinction tensor: insufficient data to estimate sigma (need >=2 trials and >=1 cell).")
+		print("extinction tensor: insufficient data to estimate sigma (need >=2 trials and >=1 cell).")
 
 
 def fit_bgpfa_and_plots(
@@ -355,6 +423,7 @@ def fit_bgpfa_and_plots(
 	press_mask: np.ndarray,
 	out_dir: Path,
 	stem: str,
+	time_start_sec: float = TIME_START_SEC,
 ):
 	"""Fit mgplvm bGPFA (Gaussian likelihood) and save MIT-style diagnostic plots."""
 	device = mgp.utils.get_device()
@@ -390,6 +459,19 @@ def fit_bgpfa_and_plots(
 	# Train
 	t0 = time.time()
 
+	def _stable_window(vals: deque[float], *, rtol: float, atol: float) -> bool:
+		if len(vals) < int(ES_WINDOW):
+			return False
+		arr = np.asarray(list(vals), dtype=float)
+		span = float(np.max(arr) - np.min(arr))
+		ref = float(np.mean(np.abs(arr)))
+		ref = max(ref, 1.0)
+		return span <= max(float(atol), float(rtol) * ref)
+
+	_hist_elbo = deque(maxlen=int(ES_WINDOW))
+	_hist_top_sd = deque(maxlen=int(ES_WINDOW))
+	_hist_recon = deque(maxlen=int(ES_WINDOW))
+
 	def cb(mod_cb, i, loss):
 		if i % PRINT_EVERY == 0:
 			sd = np.log(mod_cb.obs.dim_scale.detach().cpu().numpy().flatten())
@@ -402,6 +484,41 @@ def fit_bgpfa_and_plots(
 				np.round(sd[np.argsort(-sd)], 2),
 			)
 
+		# Early stopping: evaluate (elbo, top log s_d, recon error) on a rolling window.
+		if not EARLY_STOP:
+			return
+		if i < int(ES_MIN_STEPS):
+			return
+		if i % int(ES_CHECK_EVERY) != 0:
+			return
+
+		try:
+			with torch.no_grad():
+				lik, kl = mod_cb.forward(data, n_mc=int(ES_EVAL_N_MC))
+				den = float(ntrials * n * T)
+				elbo_pt = float((lik - kl).detach().cpu().item()) / den
+				recon_nll_pt = float((-lik).detach().cpu().item()) / den
+				sd_all = np.log(mod_cb.obs.dim_scale.detach().cpu().numpy().flatten())
+				top_sd = float(np.max(sd_all))
+			_hist_elbo.append(elbo_pt)
+			_hist_top_sd.append(top_sd)
+			_hist_recon.append(recon_nll_pt)
+		except Exception:
+			return
+
+		elbo_ok = _stable_window(_hist_elbo, rtol=float(ES_ELBO_RTOL), atol=float(ES_ELBO_ATOL))
+		sd_ok = _stable_window(_hist_top_sd, rtol=0.0, atol=float(ES_TOP_SD_ATOL))
+		rec_ok = _stable_window(_hist_recon, rtol=float(ES_RECON_RTOL), atol=float(ES_RECON_ATOL))
+		if elbo_ok and sd_ok and rec_ok:
+			print(
+				"early stop:",
+				f"iter {i}",
+				f"elbo/pt span {float(np.ptp(_hist_elbo)):.3g}",
+				f"top log s_d span {float(np.ptp(_hist_top_sd)):.3g}",
+				f"recon NLL/pt span {float(np.ptp(_hist_recon)):.3g}",
+			)
+			raise StopIteration
+
 	train_ps = mgp.crossval.training_params(
 		max_steps=MAX_STEPS,
 		n_mc=N_MC,
@@ -409,7 +526,10 @@ def fit_bgpfa_and_plots(
 		callback=cb,
 		print_every=np.nan,
 	)
-	_ = mgp.crossval.train_model(mod, data, train_ps)
+	try:
+		_ = mgp.crossval.train_model(mod, data, train_ps)
+	except StopIteration:
+		pass
 	print(f"done fitting in {time.time() - t0:.1f}s")
 
 	# Learned GP timescales (ell) per latent dimension (in ms), sorted by ARD scale
@@ -451,9 +571,10 @@ def fit_bgpfa_and_plots(
 		taus_ms = ell_bins[order] * BIN_MS
 		print("learned timescales (ms):", np.round(taus_ms).astype(int))
 
-	# Use the established experiment window (-1..3.5s)
-	t_sec = -1.0 + np.arange(T) * (BIN_MS / 1000.0)
-	tplot = np.where(t_sec <= 3.5)[0]
+	# Time axis for this fit window
+	t_sec = float(time_start_sec) + np.arange(T) * (BIN_MS / 1000.0)
+	# Plot only up to 3.5s if the fit window extends that far.
+	tplot = np.where(t_sec <= 4)[0]
 	base_idx = np.where((t_sec >= -1.0) & (t_sec < 0.0))[0]
 	def epoch_mask(name: str) -> np.ndarray:
 		name_l = str(name).lower()
@@ -695,6 +816,7 @@ def fit_bgpfa_and_plots(
 			return
 		# Condition mean trajectories in the shared latent space
 		press_mask = press_mask.astype(bool)
+		mu_trials_c = None
 		if press_mask.shape[0] != lat_mu_all.shape[0]:
 			print("3D widget: press/no-press labels missing or mismatched; showing trial 0 only.")
 			mu_press = None
@@ -712,6 +834,14 @@ def fit_bgpfa_and_plots(
 				mu_nopress = mu_sorted[~press_mask, :, :].mean(axis=0)
 			else:
 				mu_nopress = None
+			# Also keep per-trial latents for plotting "obs points" in the same centered space.
+			if CENTER_BASELINE_SHARED and shared_anchor_3 is not None:
+				mu_trials_c = mu_sorted - shared_anchor_3[None, :, :]
+			elif base_idx.size > 0:
+				anchors = mu_sorted[:, base_idx, :].mean(axis=1, keepdims=True)  # (ntrials, 1, d_fit)
+				mu_trials_c = mu_sorted - anchors
+			else:
+				mu_trials_c = mu_sorted
 		if CENTER_BASELINE_SHARED:
 			mu_press_c = center_with_anchor(mu_press, shared_anchor_3) if mu_press is not None else None
 			mu_nopress_c = center_with_anchor(mu_nopress, shared_anchor_3) if mu_nopress is not None else None
@@ -757,6 +887,36 @@ def fit_bgpfa_and_plots(
 
 		fig3 = plt.figure(figsize=(7, 6), constrained_layout=True)
 		ax3 = fig3.add_subplot(111, projection="3d")
+
+		# Optional: scatter per-trial latent "obs points" behind the mean trajectories.
+		# Color by condition: press=green, no-press=pink.
+		if mu_trials_c is not None and press_mask.shape[0] == mu_trials_c.shape[0]:
+			obs_alpha = 0.08
+			obs_size = 6
+			if int(press_mask.sum()) >= 1:
+				Pobs = (mu_trials_c[press_mask][:, tplot, :].reshape(-1, D_FIT) @ B)
+				ax3.scatter(
+					Pobs[:, 0],
+					Pobs[:, 1],
+					Pobs[:, 2],
+					color="green",
+					alpha=obs_alpha,
+					s=obs_size,
+					depthshade=False,
+					edgecolors="none",
+				)
+			if int((~press_mask).sum()) >= 1:
+				Nobs = (mu_trials_c[~press_mask][:, tplot, :].reshape(-1, D_FIT) @ B)
+				ax3.scatter(
+					Nobs[:, 0],
+					Nobs[:, 1],
+					Nobs[:, 2],
+					color="pink",
+					alpha=obs_alpha,
+					s=obs_size,
+					depthshade=False,
+					edgecolors="none",
+				)
 
 		# Plot condition means if available; otherwise fall back to trial 0
 		if mu_press_c is None and mu_nopress_c is None:

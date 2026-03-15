@@ -14,7 +14,7 @@ from scipy.ndimage import gaussian_filter1d, uniform_filter1d  # time smoothing
 # 0 = none, 1 = gaussian, 2 = sliding-window average
 SMOOTH = 1
 BIN_MS = 50          # each bin is 50 ms
-GAUSS_SIGMA_MS = 83 # gaussian sigma (typical: 50–100 ms)
+GAUSS_SIGMA_MS = 80 # gaussian sigma (typical: 50–100 ms)
 SW_WIDTH_MS = 200    # sliding window width (e.g., 200 ms)
 SW_STEP_MS = 50      # step size (50 ms bins -> effectively step=1 bin)
 
