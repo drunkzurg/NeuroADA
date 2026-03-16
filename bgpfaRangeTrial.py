@@ -88,6 +88,15 @@ FA_POINT_SIZE = 6
 # Uses a Gaussian likelihood with fixed per-cell sigma.
 DO_FIT_BGPFA = True
 
+# Optional: export fitted latents + metadata for downstream decoders.
+# This writes a single compressed NPZ containing:
+# - lat_mu: (n_trials, T, d_fit) posterior mean latents
+# - order: ARD ranking (descending dim_scale)
+# - t_sec: time axis for the windowed tensor
+# - trial_nums, press_mask
+# - plus some useful model scalars if available
+EXPORT_BGPFA_LATENTS = True
+
 # Optional: export diagnostic plots from Jensen & Kao tutorial.
 # 1) ARD scatter: log(s_d) vs latent mean scale.
 # 2) 2D mean trajectories: latent1 vs latent2 for press/no-press means.
@@ -95,11 +104,14 @@ SAVE_BGPFA_ARD_NU_PLOT = True
 SAVE_BGPFA_MEAN_TRAJ_2D = True
 BGPFA_EXPORT_DPI = 220
 
+# For latent export
+LATENTS_EXPORT_COMPRESS = True
+
 # bGPFA parameters
-D_FIT = 4  # upper bound on latent dimensionality (ARD will discard dims)
+D_FIT = 5  # upper bound on latent dimensionality (ARD will discard dims)
 ELL0_BINS = 200 / BIN_MS  # initial GP lengthscale (~200 ms), expressed in bins
 RHO = 2.0  # mgplvm rel_scale (initial latent prior scale)
-MAX_STEPS = 7000
+MAX_STEPS = 5000
 N_MC = 20
 LRATE = 3.0e-2
 PRINT_EVERY = 100
@@ -589,6 +601,70 @@ def save_bgpfa_mean_trajectories_2d(
 	print("saved:", out_path)
 
 
+def export_bgpfa_latents_npz(
+	*,
+	out_path: Path,
+	lat_mu: np.ndarray,
+	order: np.ndarray,
+	t_sec: np.ndarray,
+	trial_nums: list[int],
+	press_mask: np.ndarray,
+	trial_type: np.ndarray | None = None,
+	behavior: np.ndarray | None = None,
+	rat_id: int | None = None,
+	cell_ids: list[int] | None = None,
+	condition: str | None = None,
+	model_info: dict[str, object] | None = None,
+	compress: bool = True,
+) -> None:
+	"""Export bGPFA latents and metadata to a single NPZ file.
+
+	This is intended for downstream decoding / feature scoring on a fixed latent cloud.
+	"""
+	out_path = Path(out_path)
+	out_path.parent.mkdir(parents=True, exist_ok=True)
+
+	payload: dict[str, object] = {
+		"lat_mu": np.asarray(lat_mu, dtype=float),
+		"order": np.asarray(order, dtype=int),
+		"t_sec": np.asarray(t_sec, dtype=float),
+		"trial_nums": np.asarray(trial_nums, dtype=int),
+		"press_mask": np.asarray(press_mask, dtype=bool),
+	}
+	if trial_type is not None:
+		payload["trial_type"] = np.asarray(trial_type, dtype=int)
+	if behavior is not None:
+		payload["behavior"] = np.asarray(behavior, dtype=int)
+	if rat_id is not None:
+		payload["rat_id"] = np.asarray(int(rat_id), dtype=int)
+		payload["rat_id_trials"] = np.full((int(np.asarray(trial_nums).size),), int(rat_id), dtype=int)
+	if cell_ids is not None:
+		payload["cell_ids"] = np.asarray(cell_ids, dtype=int)
+		if rat_id is not None:
+			payload["cell_rat_id"] = np.full((int(np.asarray(cell_ids).size),), int(rat_id), dtype=int)
+	if condition is not None:
+		# store as a 0-d object scalar so round-trips are safe
+		cond = np.empty((), dtype=object)
+		cond[()] = str(condition)
+		payload["condition"] = cond
+	if model_info:
+		# Store as a 0-d object array containing the dict (survives NPZ round-trips).
+		obj = np.empty((), dtype=object)
+		obj[()] = dict(model_info)
+		payload["model_info"] = obj
+		# Backward/compat convenience: also store per-key info_* scalars.
+		for k, v in model_info.items():
+			vv = np.empty((), dtype=object)
+			vv[()] = v
+			payload[f"info_{k}"] = vv
+
+	if bool(compress):
+		np.savez_compressed(out_path, **payload)
+	else:
+		np.savez(out_path, **payload)
+	print("saved:", out_path)
+
+
 def condition_mean_trajectories(
 	lat_mu: np.ndarray,
 	*,
@@ -919,6 +995,18 @@ def main() -> None:
 	print(f"cells by rat: {rat_cell_counts_str}")
 	print(f"binning: n_bins={schema.n_bins} | bin_ms={BIN_MS} | time_start_sec={TIME_START_SEC}")
 
+	def _infer_condition_from_filename(p: Path) -> str:
+		"""Best-effort tag for stress/control grouping.
+
+		Common patterns in this repo: *_con_* (control) and *_str_* (stress).
+		"""
+		s = str(p.stem).lower()
+		if "_con" in s or "con_" in s or "control" in s:
+			return "control"
+		if "_str" in s or "str_" in s or "stress" in s:
+			return "stress"
+		return "unknown"
+
 	def _beh_label(v: int) -> str:
 		return "press" if int(v) > 0 else "no_press"
 
@@ -957,8 +1045,11 @@ def main() -> None:
 			& (df["trial_num"] >= int(TRIAL_MIN))
 			& (df["trial_num"] <= int(TRIAL_MAX))
 		]
+		trial_type_by_trial = beh_use.groupby("trial_num")["trial_type"].max().to_dict()
 		beh_by_trial = beh_use.groupby("trial_num")["behavior"].max().to_dict()
+		behavior_vec = np.array([int(beh_by_trial.get(int(tn), 0)) for tn in trial_nums], dtype=int)
 		press_mask = np.array([int(beh_by_trial.get(int(tn), 0)) > 0 for tn in trial_nums], dtype=bool)
+		trial_type_vec = np.array([int(trial_type_by_trial.get(int(tn), -1)) for tn in trial_nums], dtype=int)
 		n_press = int(np.sum(press_mask))
 		n_nopress = int(len(trial_nums) - n_press)
 		beh_str = f"press={n_press} no_press={n_nopress}"
@@ -995,6 +1086,7 @@ def main() -> None:
 
 		out_dir = args[0].parent / "bgpfa_range_trial"
 		stem = f"{args[0].stem}_rat{int(RAT_ID)}_trials{int(TRIAL_MIN)}-{int(TRIAL_MAX)}_{str(DS_TRIAL_TYPE).lower()}"
+		condition = _infer_condition_from_filename(args[0])
 
 		if SAVE_PAIRED_HEATMAPS:
 			out_path = out_dir / f"{stem}_mean_and_sigma.png"
@@ -1016,6 +1108,44 @@ def main() -> None:
 					f"| d_fit={int(D_FIT)} | n_mc={int(N_MC)} | steps={int(MAX_STEPS)}"
 				)
 				mod, lat_mu, order = fit_bgpfa(Yw, sigma_cells=sigma_cells)
+				if bool(EXPORT_BGPFA_LATENTS):
+					# Pull a few extra model scalars if present (best-effort).
+					model_info: dict[str, object] = {
+						"rat_id": int(RAT_ID),
+						"trial_min": int(TRIAL_MIN),
+						"trial_max": int(TRIAL_MAX),
+						"ds_trial_type": str(DS_TRIAL_TYPE),
+						"condition": str(condition),
+						"sigma_scale": float(SIGMA_SCALE),
+						"d_fit": int(D_FIT),
+						"ell0_bins": float(ELL0_BINS),
+						"rho": float(RHO),
+					}
+					try:
+						ds = mod.obs.dim_scale.detach().cpu().numpy().flatten().astype(float)
+						model_info["dim_scale"] = ds
+					except Exception:
+						pass
+					try:
+						ell = mod.lat_dist.ell.detach().cpu().numpy().flatten().astype(float)
+						model_info["ell_bins"] = ell
+					except Exception:
+						pass
+					export_bgpfa_latents_npz(
+						out_path=(out_dir / f"{stem}_bgpfa_latents.npz"),
+						lat_mu=lat_mu,
+						order=order,
+						t_sec=tw,
+						trial_nums=trial_nums,
+						press_mask=press_mask,
+						trial_type=trial_type_vec,
+						behavior=behavior_vec,
+						rat_id=int(RAT_ID),
+						cell_ids=cell_ids,
+						condition=str(condition),
+						model_info=model_info,
+						compress=bool(LATENTS_EXPORT_COMPRESS),
+					)
 				if bool(SAVE_BGPFA_ARD_NU_PLOT):
 					plot_bgpfa_logsd_vs_latent_mean_scale(
 						mod,
