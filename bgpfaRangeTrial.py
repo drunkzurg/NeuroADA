@@ -48,7 +48,7 @@ TIME_START_SEC = -1.0  # time of bin_1 relative to cue onset
 MODE: Literal["single_trial", "trial_range"] = "trial_range"
 
 # Selection
-RAT_ID = 1
+RAT_ID = 7
 TRIAL_NUM = 85  # used if MODE == "single_trial"
 TRIAL_MIN = 50  # used if MODE == "trial_range"
 TRIAL_MAX = 150
@@ -64,8 +64,14 @@ TMAX_SEC: float | None = 3.5
 SIGMA_AGG: Literal["rms", "mean"] = "rms"
 
 # If True, estimate sigma from within-behavior variability (press vs no-press)
-# and pool the variances into a single σ(t) per cell.
+# and pool the variances into a single σ(t) PER CELL (and per time-bin).
+#
+# Important: this does NOT create a global sigma shared by all cells.
+# It estimates per-cell noise while avoiding inflating sigma due to
+# press/no-press mean shifts (i.e., treating behavior as “noise”).
+# per cell: weight by number of trials in each behavior 
 SIGMA_WITHIN_BEHAVIOR = True
+
 
 # Scale factor applied to the per-cell sigma that would be passed to a Gaussian likelihood.
 # (Does not change the mean activity; just rescales the measurement-noise level.)
@@ -110,8 +116,8 @@ LATENTS_EXPORT_COMPRESS = True
 # bGPFA parameters
 D_FIT = 5  # upper bound on latent dimensionality (ARD will discard dims)
 ELL0_BINS = 200 / BIN_MS  # initial GP lengthscale (~200 ms), expressed in bins
-RHO = 2.0  # mgplvm rel_scale (initial latent prior scale)
-MAX_STEPS = 5000
+RHO = 2.0  # mgplvm rel_scale (initial latent prior scale/ GP amplitude/ latent variance (?))
+MAX_STEPS = 4000
 N_MC = 20
 LRATE = 3.0e-2
 PRINT_EVERY = 100
@@ -240,7 +246,8 @@ def estimate_sigma_from_trials(
 	Y_trials: np.ndarray,
 	*,
 	press_mask: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+	sigma_within_behavior: bool | None = None,
+) -> tuple[np.ndarray, np.ndarray, str]:
 	"""Estimate trial-to-trial variability.
 
 	Parameters
@@ -251,17 +258,26 @@ def estimate_sigma_from_trials(
 	-------
 	sigma_cells : (n_cells,) aggregated sigma per cell across time
 	sigma_t : (n_cells, T) per-time std across trials
+	sigma_mode : str describing which estimator was used
 	"""
 	if Y_trials.ndim != 3 or int(Y_trials.shape[0]) < 2:
 		raise ValueError("need Y_trials with >=2 trials to estimate sigma")
 	# Default: std across all trials for each cell/time-bin
 	sigma_t_all = np.std(Y_trials, axis=0, ddof=0)  # (n_cells, T)
 	sigma_t = sigma_t_all
+	sigma_mode = "all_trials"
 
-	# Optional: pooled within-behavior noise.
+	use_within = bool(SIGMA_WITHIN_BEHAVIOR) if sigma_within_behavior is None else bool(sigma_within_behavior)
+
+	# When pooling within behavior, we ALWAYS weight by the number of trials
+	# in each behavior (press vs no-press): vpool = (n1*v1 + n0*v0) / (n1+n0).
+	# This is the standard pooled-variance estimator and is typically preferable
+	# under class imbalance.
+
+	# Optional: pooled within-behavior noise (still PER CELL and per time-bin).
 	# This attempts to estimate measurement noise without inflating it due to
 	# press/no-press mean shifts.
-	if bool(SIGMA_WITHIN_BEHAVIOR) and press_mask is not None and press_mask.shape[0] == Y_trials.shape[0]:
+	if use_within and press_mask is not None and press_mask.shape[0] == Y_trials.shape[0]:
 		m1 = press_mask.astype(bool)
 		m0 = ~m1
 		if int(np.sum(m1)) >= 2 and int(np.sum(m0)) >= 2:
@@ -273,11 +289,12 @@ def estimate_sigma_from_trials(
 			n0 = float(Y0.shape[0])
 			vpool = (n1 * v1 + n0 * v0) / max((n1 + n0), 1.0)
 			sigma_t = np.sqrt(vpool)
+			sigma_mode = "within_behavior_pooled[n]"
 	if str(SIGMA_AGG).lower() == "mean":
 		sigma_cells = sigma_t.mean(axis=1)
 	else:
 		sigma_cells = np.sqrt((sigma_t ** 2).mean(axis=1))
-	return sigma_cells.astype(float), sigma_t.astype(float)
+	return sigma_cells.astype(float), sigma_t.astype(float), str(sigma_mode)
 
 
 def compute_trial_average(Y_trials: np.ndarray) -> np.ndarray:
@@ -614,6 +631,10 @@ def export_bgpfa_latents_npz(
 	rat_id: int | None = None,
 	cell_ids: list[int] | None = None,
 	condition: str | None = None,
+	sigma_cells: np.ndarray | None = None,
+	sigma_scale: float | None = None,
+	sigma_within_behavior: bool | None = None,
+	sigma_mode: str | None = None,
 	model_info: dict[str, object] | None = None,
 	compress: bool = True,
 ) -> None:
@@ -647,6 +668,16 @@ def export_bgpfa_latents_npz(
 		cond = np.empty((), dtype=object)
 		cond[()] = str(condition)
 		payload["condition"] = cond
+	if sigma_cells is not None:
+		payload["sigma_cells"] = np.asarray(sigma_cells, dtype=float)
+	if sigma_scale is not None:
+		payload["sigma_scale"] = np.asarray(float(sigma_scale), dtype=float)
+	if sigma_within_behavior is not None:
+		payload["sigma_within_behavior"] = np.asarray(bool(sigma_within_behavior), dtype=bool)
+	if sigma_mode is not None:
+		m = np.empty((), dtype=object)
+		m[()] = str(sigma_mode)
+		payload["sigma_mode"] = m
 	if model_info:
 		# Store as a 0-d object array containing the dict (survives NPZ round-trips).
 		obj = np.empty((), dtype=object)
@@ -1063,7 +1094,11 @@ def main() -> None:
 			return
 
 		Y_mean = compute_trial_average(Yw)  # (n_cells, T)
-		sigma_cells, sigma_t = estimate_sigma_from_trials(Yw, press_mask=press_mask)
+		sigma_cells, sigma_t, sigma_mode = estimate_sigma_from_trials(
+			Yw,
+			press_mask=press_mask,
+			sigma_within_behavior=bool(SIGMA_WITHIN_BEHAVIOR),
+		)
 		sigma_cells_scaled = np.maximum(sigma_cells * float(SIGMA_SCALE), 1e-3)
 		print(f"mode: trial_range | rat={RAT_ID} trials={TRIAL_MIN}..{TRIAL_MAX} | trial_type={DS_TRIAL_TYPE} | behavior: {beh_str}")
 		print(f"tensor Y: shape={tuple(Y.shape)} (ntrial, ncell, T)")
@@ -1072,7 +1107,7 @@ def main() -> None:
 		print(f"kept trials: {len(trial_nums)} | kept cells: {len(cell_ids)}")
 		print(
 			"sigma mode:",
-			"within_behavior_pooled" if (bool(SIGMA_WITHIN_BEHAVIOR) and int(n_press) >= 2 and int(n_nopress) >= 2) else "all_trials",
+			sigma_mode,
 			f"| sigma_scale={float(SIGMA_SCALE):g}",
 		)
 		print(
@@ -1132,7 +1167,7 @@ def main() -> None:
 					except Exception:
 						pass
 					export_bgpfa_latents_npz(
-						out_path=(out_dir / f"{stem}_bgpfa_latents.npz"),
+						out_path=(out_dir / "models" / f"{stem}_bgpfa_latents.npz"), #models dir
 						lat_mu=lat_mu,
 						order=order,
 						t_sec=tw,
@@ -1143,6 +1178,10 @@ def main() -> None:
 						rat_id=int(RAT_ID),
 						cell_ids=cell_ids,
 						condition=str(condition),
+						sigma_cells=sigma_cells,
+						sigma_scale=float(SIGMA_SCALE),
+						sigma_within_behavior=bool(SIGMA_WITHIN_BEHAVIOR),
+						sigma_mode=str(sigma_mode),
 						model_info=model_info,
 						compress=bool(LATENTS_EXPORT_COMPRESS),
 					)
