@@ -48,7 +48,7 @@ TIME_START_SEC = -1.0  # time of bin_1 relative to cue onset
 MODE: Literal["single_trial", "trial_range"] = "trial_range"
 
 # Selection
-RAT_ID = 7
+RAT_ID = 5
 TRIAL_NUM = 85  # used if MODE == "single_trial"
 TRIAL_MIN = 50  # used if MODE == "trial_range"
 TRIAL_MAX = 150
@@ -1031,6 +1031,7 @@ def main() -> None:
 
 		Common patterns in this repo: *_con_* (control) and *_str_* (stress).
 		"""
+
 		s = str(p.stem).lower()
 		if "_con" in s or "con_" in s or "control" in s:
 			return "control"
@@ -1099,7 +1100,6 @@ def main() -> None:
 			press_mask=press_mask,
 			sigma_within_behavior=bool(SIGMA_WITHIN_BEHAVIOR),
 		)
-		sigma_cells_scaled = np.maximum(sigma_cells * float(SIGMA_SCALE), 1e-3)
 		print(f"mode: trial_range | rat={RAT_ID} trials={TRIAL_MIN}..{TRIAL_MAX} | trial_type={DS_TRIAL_TYPE} | behavior: {beh_str}")
 		print(f"tensor Y: shape={tuple(Y.shape)} (ntrial, ncell, T)")
 		print(f"time span: {t_sec[0]:.3f} .. {t_sec[-1]:.3f}")
@@ -1108,15 +1108,8 @@ def main() -> None:
 		print(
 			"sigma mode:",
 			sigma_mode,
+			f"(agg={str(SIGMA_AGG).lower()})",
 			f"| sigma_scale={float(SIGMA_SCALE):g}",
-		)
-		print(
-			"sigma per cell:",
-			f"mean {float(np.mean(sigma_cells_scaled)):.3f}",
-			f"sd {float(np.std(sigma_cells_scaled, ddof=0)):.3f}",
-			f"min {float(np.min(sigma_cells_scaled)):.3f}",
-			f"max {float(np.max(sigma_cells_scaled)):.3f}",
-			f"(agg={SIGMA_AGG})",
 		)
 
 		out_dir = args[0].parent / "bgpfa_range_trial"

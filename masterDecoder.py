@@ -1,9 +1,10 @@
-"""Inspect exported bGPFA latents (pre-decoder).
+"""Inspect exported bGPFA latents (inspector + minimal decoder).
 
 This script loads a single `*_bgpfa_latents.npz` export from `bgpfaRangeTrial.py`
 and provides an interactive 3D widget for exploring the latent cloud.
 
-It intentionally contains NO decoding / classifier logic.
+It contains a minimal, dependency-free linear decoder for press vs no-press
+that can be invoked via CLI flags.
 
 Mode naming:
 - MODE="inspect" is the canonical viewer/inspector mode.
@@ -21,6 +22,585 @@ import numpy as np
 
 MODE: Literal["inspect", "view_model", "decode", "other"] = "inspect"
 NPZ_PATH: str | None = None
+
+
+# -------------------- Minimal linear decoding --------------------
+
+
+def _stratified_kfold_indices(y: np.ndarray, n_splits: int, rng: np.random.Generator) -> list[tuple[np.ndarray, np.ndarray]]:
+	"""Return list of (train_idx, test_idx) for stratified K-fold.
+
+	No sklearn dependency; designed for binary labels.
+	"""
+	y = np.asarray(y).astype(int).ravel()
+	if y.ndim != 1:
+		raise ValueError("y must be 1D")
+	if n_splits < 2:
+		raise ValueError("n_splits must be >=2")
+	idx1 = np.where(y > 0)[0]
+	idx0 = np.where(y <= 0)[0]
+	if idx1.size < 2 or idx0.size < 2:
+		raise ValueError("need >=2 samples per class for CV")
+	rng.shuffle(idx1)
+	rng.shuffle(idx0)
+	folds1 = np.array_split(idx1, int(n_splits))
+	folds0 = np.array_split(idx0, int(n_splits))
+	folds: list[tuple[np.ndarray, np.ndarray]] = []
+	all_idx = np.arange(y.size, dtype=int)
+	for k in range(int(n_splits)):
+		test_idx = np.concatenate([folds1[k], folds0[k]]).astype(int)
+		mask = np.ones((y.size,), dtype=bool)
+		mask[test_idx] = False
+		train_idx = all_idx[mask]
+		folds.append((train_idx.astype(int), test_idx.astype(int)))
+	return folds
+
+
+def _fit_lda_binary(
+	X: np.ndarray,
+	y: np.ndarray,
+	*,
+	reg: float = 1e-6,
+	prior: Literal["empirical", "equal"] = "empirical",
+) -> tuple[np.ndarray, float]:
+	"""Fit a regularized 2-class LDA (linear decision boundary).
+
+	Returns (w, b) for decision function f(x)=w^T x + b.
+	"""
+	X = np.asarray(X, dtype=float)
+	y = np.asarray(y, dtype=int).ravel()
+	if X.ndim != 2:
+		raise ValueError("X must be 2D")
+	if X.shape[0] != y.size:
+		raise ValueError("X rows must match y")
+	cls1 = y > 0
+	cls0 = ~cls1
+	if int(np.sum(cls1)) < 2 or int(np.sum(cls0)) < 2:
+		raise ValueError("need >=2 samples per class")
+	mu1 = X[cls1].mean(axis=0)
+	mu0 = X[cls0].mean(axis=0)
+	X1c = X[cls1] - mu1
+	X0c = X[cls0] - mu0
+	# Pooled covariance (ML); add diagonal regularization for stability.
+	S = (X1c.T @ X1c + X0c.T @ X0c) / float(max(X.shape[0] - 2, 1))
+	S = S + float(reg) * np.eye(int(X.shape[1]), dtype=float)
+	try:
+		w = np.linalg.solve(S, (mu1 - mu0))
+	except np.linalg.LinAlgError:
+		w = np.linalg.pinv(S) @ (mu1 - mu0)
+	# Intercept includes a log-prior term.
+	# - empirical: shifts boundary toward majority class (standard Bayes rule)
+	# - equal: visualization-friendly midplane between class Gaussians
+	if str(prior).lower() == "equal":
+		pi1 = 0.5
+		pi0 = 0.5
+	else:
+		pi1 = float(np.mean(cls1))
+		pi0 = float(np.mean(cls0))
+	pi1 = max(pi1, 1e-12)
+	pi0 = max(pi0, 1e-12)
+	b = -0.5 * float((mu1 + mu0) @ w) + float(np.log(pi1 / pi0))
+	return w.astype(float), float(b)
+
+
+def _predict_linear(X: np.ndarray, w: np.ndarray, b: float) -> np.ndarray:
+	X = np.asarray(X, dtype=float)
+	w = np.asarray(w, dtype=float).ravel()
+	s = X @ w + float(b)
+	return (s > 0).astype(int)
+
+
+def decode_press_over_time(
+	lat_mu: np.ndarray,
+	*,
+	y: np.ndarray,
+	dims: np.ndarray,
+	t_sec: np.ndarray,
+	n_splits: int = 5,
+	n_shuffles: int = 50,
+	reg: float = 1e-6,
+	random_seed: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+	"""Decode press/no-press at each time bin using a linear LDA classifier.
+
+	Returns
+	-------
+	A : (T,) cross-validated accuracy
+	A_shuf : (T,) mean shuffled-label cross-validated accuracy
+	deltaA : (T,) A - A_shuf
+	"""
+	lat_mu = np.asarray(lat_mu, dtype=float)
+	y = np.asarray(y, dtype=int).ravel()
+	dims = np.asarray(dims, dtype=int).ravel()
+	if lat_mu.ndim != 3:
+		raise ValueError("lat_mu must be (n_trials, T, d_lat)")
+	n_trials, T, d_lat = (int(lat_mu.shape[0]), int(lat_mu.shape[1]), int(lat_mu.shape[2]))
+	if y.size != n_trials:
+		raise ValueError("y must match n_trials")
+	if dims.size != 3:
+		raise ValueError("dims must have 3 entries")
+	if np.any(dims < 0) or np.any(dims >= d_lat):
+		raise ValueError("dims out of range")
+	if int(np.asarray(t_sec).size) != T:
+		# allow mismatch; decoding is still defined per-bin
+		pass
+
+	rng = np.random.default_rng(int(random_seed))
+	# Build a single stratified CV split to reuse across time bins.
+	folds = _stratified_kfold_indices(y, int(n_splits), rng)
+
+	A = np.zeros((T,), dtype=float)
+	A_shuf = np.zeros((T,), dtype=float)
+	for t in range(int(T)):
+		X_t = lat_mu[:, t, dims]
+		# CV accuracy
+		acc = []
+		for tr, te in folds:
+			w, b = _fit_lda_binary(X_t[tr], y[tr], reg=float(reg), prior="empirical")
+			pred = _predict_linear(X_t[te], w, b)
+			acc.append(float(np.mean(pred == y[te])))
+		A[t] = float(np.mean(acc))
+
+		# Shuffled-label baseline (same folds, refit classifier each shuffle)
+		acc_sh = []
+		for _ in range(int(max(1, n_shuffles))):
+			y_sh = rng.permutation(y)
+			acc_k = []
+			for tr, te in folds:
+				w, b = _fit_lda_binary(X_t[tr], y_sh[tr], reg=float(reg), prior="empirical")
+				pred = _predict_linear(X_t[te], w, b)
+				acc_k.append(float(np.mean(pred == y_sh[te])))
+			acc_sh.append(float(np.mean(acc_k)))
+		A_shuf[t] = float(np.mean(acc_sh))
+
+	deltaA = A - A_shuf
+	return A, A_shuf, deltaA
+
+
+def decode_press_window_search(
+	lat_mu: np.ndarray,
+	*,
+	y: np.ndarray,
+	dims: np.ndarray,
+	t_sec: np.ndarray,
+	window_bins: int = 5,
+	step_bins: int = 1,
+	n_splits: int = 5,
+	n_shuffles: int = 50,
+	reg: float = 1e-6,
+	random_seed: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+	"""Search over sliding windows to find the best decoding window.
+
+	Each window uses features X_w = mean_t(lat_mu[:, t0:t1, dims]) which yields
+	one 3D point per trial.
+
+	Returns
+	-------
+	win_t0 : (W,) start times (s)
+	win_t1 : (W,) end times (s)
+	win_tc : (W,) center times (s)
+	A_win : (W,) CV accuracy per window
+	A_shuf_win : (W,) mean shuffled-label CV accuracy per window
+	deltaA_win : (W,) A_win - A_shuf_win
+	"""
+	lat_mu = np.asarray(lat_mu, dtype=float)
+	y = np.asarray(y, dtype=int).ravel()
+	dims = np.asarray(dims, dtype=int).ravel()
+	tt = np.asarray(t_sec, dtype=float).ravel()
+	if lat_mu.ndim != 3:
+		raise ValueError("lat_mu must be (n_trials, T, d_lat)")
+	n_trials, T, d_lat = (int(lat_mu.shape[0]), int(lat_mu.shape[1]), int(lat_mu.shape[2]))
+	if y.size != n_trials:
+		raise ValueError("y must match n_trials")
+	if dims.size != 3:
+		raise ValueError("dims must have 3 entries")
+	if np.any(dims < 0) or np.any(dims >= d_lat):
+		raise ValueError("dims out of range")
+	if int(tt.size) != int(T):
+		# fall back to bin index if time axis is missing
+		tt = np.arange(T, dtype=float)
+	window_bins = int(max(1, window_bins))
+	step_bins = int(max(1, step_bins))
+	if window_bins > T:
+		window_bins = int(T)
+
+	rng = np.random.default_rng(int(random_seed))
+	folds = _stratified_kfold_indices(y, int(n_splits), rng)
+
+	starts = list(range(0, int(T) - int(window_bins) + 1, int(step_bins)))
+	if not starts:
+		starts = [0]
+
+	A_win = np.zeros((len(starts),), dtype=float)
+	A_shuf_win = np.zeros((len(starts),), dtype=float)
+	win_t0 = np.zeros((len(starts),), dtype=float)
+	win_t1 = np.zeros((len(starts),), dtype=float)
+	win_tc = np.zeros((len(starts),), dtype=float)
+
+	for i, t0 in enumerate(starts):
+		t1 = int(t0 + window_bins)
+		Xw = np.mean(lat_mu[:, t0:t1, dims], axis=1)
+		acc = []
+		for tr, te in folds:
+			w, b = _fit_lda_binary(Xw[tr], y[tr], reg=float(reg), prior="empirical")
+			pred = _predict_linear(Xw[te], w, b)
+			acc.append(float(np.mean(pred == y[te])))
+		A_win[i] = float(np.mean(acc))
+
+		acc_sh = []
+		for _ in range(int(max(1, n_shuffles))):
+			y_sh = rng.permutation(y)
+			acc_k = []
+			for tr, te in folds:
+				w, b = _fit_lda_binary(Xw[tr], y_sh[tr], reg=float(reg), prior="empirical")
+				pred = _predict_linear(Xw[te], w, b)
+				acc_k.append(float(np.mean(pred == y_sh[te])))
+			acc_sh.append(float(np.mean(acc_k)))
+		A_shuf_win[i] = float(np.mean(acc_sh))
+
+		win_t0[i] = float(tt[int(t0)])
+		win_t1[i] = float(tt[int(t1 - 1)])
+		win_tc[i] = float(tt[int(t0 + (window_bins - 1) // 2)])
+
+	deltaA_win = A_win - A_shuf_win
+	return win_t0, win_t1, win_tc, A_win, A_shuf_win, deltaA_win
+
+
+def decode_press_window_search_variable(
+	lat_mu: np.ndarray,
+	*,
+	y: np.ndarray,
+	dims: np.ndarray,
+	t_sec: np.ndarray,
+	min_window_bins: int = 3,
+	max_window_bins: int = 15,
+	n_splits: int = 5,
+	n_shuffles: int = 50,
+	reg: float = 1e-6,
+	random_seed: int = 0,
+	start_step_bins: int = 1,
+	len_step_bins: int = 1,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+	"""Search over windows where BOTH edges can move (t0/t1), with variable length.
+
+	We enumerate candidate windows by (t0, length) where:
+	- length in [min_window_bins, max_window_bins]
+	- t1 = t0 + length
+
+	Each window uses features X_w = mean_t(lat_mu[:, t0:t1, dims]) (one point per trial).
+
+	Returns
+	-------
+	win_t0 : (W,)
+	win_t1 : (W,)
+	win_tc : (W,)
+	win_len_bins : (W,) window length in bins
+	A_win : (W,)
+	A_shuf_win : (W,)
+	deltaA_win : (W,)
+	"""
+	lat_mu = np.asarray(lat_mu, dtype=float)
+	y = np.asarray(y, dtype=int).ravel()
+	dims = np.asarray(dims, dtype=int).ravel()
+	tt = np.asarray(t_sec, dtype=float).ravel()
+	if lat_mu.ndim != 3:
+		raise ValueError("lat_mu must be (n_trials, T, d_lat)")
+	n_trials, T, d_lat = (int(lat_mu.shape[0]), int(lat_mu.shape[1]), int(lat_mu.shape[2]))
+	if y.size != n_trials:
+		raise ValueError("y must match n_trials")
+	if dims.size != 3:
+		raise ValueError("dims must have 3 entries")
+	if np.any(dims < 0) or np.any(dims >= d_lat):
+		raise ValueError("dims out of range")
+	if int(tt.size) != int(T):
+		# fall back to bin index if time axis is missing
+		tt = np.arange(T, dtype=float)
+
+	min_window_bins = int(max(1, min_window_bins))
+	max_window_bins = int(max(min_window_bins, max_window_bins))
+	max_window_bins = int(min(max_window_bins, T))
+	start_step_bins = int(max(1, start_step_bins))
+	len_step_bins = int(max(1, len_step_bins))
+
+	rng = np.random.default_rng(int(random_seed))
+	folds = _stratified_kfold_indices(y, int(n_splits), rng)
+
+	# Enumerate windows.
+	windows: list[tuple[int, int]] = []
+	for L in range(int(min_window_bins), int(max_window_bins) + 1, int(len_step_bins)):
+		for t0 in range(0, int(T) - int(L) + 1, int(start_step_bins)):
+			windows.append((int(t0), int(t0 + L)))
+	if not windows:
+		windows = [(0, int(T))]
+
+	W = int(len(windows))
+	win_t0 = np.zeros((W,), dtype=float)
+	win_t1 = np.zeros((W,), dtype=float)
+	win_tc = np.zeros((W,), dtype=float)
+	win_len = np.zeros((W,), dtype=int)
+	A_win = np.zeros((W,), dtype=float)
+	A_shuf_win = np.zeros((W,), dtype=float)
+
+	for i, (t0, t1) in enumerate(windows):
+		Xw = np.mean(lat_mu[:, t0:t1, dims], axis=1)
+		acc = []
+		for tr, te in folds:
+			w, b = _fit_lda_binary(Xw[tr], y[tr], reg=float(reg), prior="empirical")
+			pred = _predict_linear(Xw[te], w, b)
+			acc.append(float(np.mean(pred == y[te])))
+		A_win[i] = float(np.mean(acc))
+
+		acc_sh = []
+		for _ in range(int(max(1, n_shuffles))):
+			y_sh = rng.permutation(y)
+			acc_k = []
+			for tr, te in folds:
+				w, b = _fit_lda_binary(Xw[tr], y_sh[tr], reg=float(reg), prior="empirical")
+				pred = _predict_linear(Xw[te], w, b)
+				acc_k.append(float(np.mean(pred == y_sh[te])))
+			acc_sh.append(float(np.mean(acc_k)))
+		A_shuf_win[i] = float(np.mean(acc_sh))
+
+		win_t0[i] = float(tt[int(t0)])
+		win_t1[i] = float(tt[int(t1 - 1)])
+		win_tc[i] = float(tt[int(t0 + (int(t1 - t0) - 1) // 2)])
+		win_len[i] = int(t1 - t0)
+
+	deltaA_win = A_win - A_shuf_win
+	return win_t0, win_t1, win_tc, win_len.astype(int), A_win, A_shuf_win, deltaA_win
+
+
+def score_fixed_plane_over_time(
+	lat_mu: np.ndarray,
+	*,
+	y: np.ndarray,
+	dims: np.ndarray,
+	w: np.ndarray,
+	b: float,
+	n_shuffles: int = 200,
+	random_seed: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+	"""Score a fixed linear plane across all time bins.
+
+	The plane (w,b) is treated as fixed; we report accuracy at each time bin.
+	A_shuf is computed by permuting labels while holding predictions fixed.
+	"""
+	lat_mu = np.asarray(lat_mu, dtype=float)
+	y = np.asarray(y, dtype=int).ravel()
+	dims = np.asarray(dims, dtype=int).ravel()
+	w = np.asarray(w, dtype=float).ravel()
+	if lat_mu.ndim != 3:
+		raise ValueError("lat_mu must be (n_trials, T, d_lat)")
+	n_trials, T, d_lat = (int(lat_mu.shape[0]), int(lat_mu.shape[1]), int(lat_mu.shape[2]))
+	if y.size != n_trials:
+		raise ValueError("y must match n_trials")
+	if dims.size != 3:
+		raise ValueError("dims must have 3 entries")
+	if np.any(dims < 0) or np.any(dims >= d_lat):
+		raise ValueError("dims out of range")
+	if w.size != 3:
+		raise ValueError("w must be 3D")
+
+	rng = np.random.default_rng(int(random_seed))
+	A = np.zeros((T,), dtype=float)
+	A_shuf = np.zeros((T,), dtype=float)
+	for t in range(int(T)):
+		X_t = np.asarray(lat_mu[:, t, dims], dtype=float)
+		pred = _predict_linear(X_t, w, float(b))
+		A[t] = float(np.mean(pred == y))
+		acc_sh = []
+		for _ in range(int(max(1, n_shuffles))):
+			y_sh = rng.permutation(y)
+			acc_sh.append(float(np.mean(pred == y_sh)))
+		A_shuf[t] = float(np.mean(acc_sh))
+
+	deltaA = A - A_shuf
+	return A, A_shuf, deltaA
+
+
+def plot_window_search_and_fixed_plane(
+	*,
+	t_sec: np.ndarray,
+	win_t0: np.ndarray,
+	win_t1: np.ndarray,
+	win_tc: np.ndarray,
+	deltaA_win: np.ndarray,
+	A_fixed: np.ndarray,
+	A_shuf_fixed: np.ndarray,
+	deltaA_fixed: np.ndarray,
+	chosen_t0: float,
+	chosen_t1: float,
+	title: str,
+	out_path: str | Path | None = None,
+	show: bool = True,
+) -> None:
+	import matplotlib.pyplot as plt
+
+	tt = np.asarray(t_sec, dtype=float).ravel()
+	win_tc = np.asarray(win_tc, dtype=float).ravel()
+	deltaA_win = np.asarray(deltaA_win, dtype=float).ravel()
+	A_fixed = np.asarray(A_fixed, dtype=float).ravel()
+	A_shuf_fixed = np.asarray(A_shuf_fixed, dtype=float).ravel()
+	deltaA_fixed = np.asarray(deltaA_fixed, dtype=float).ravel()
+
+	fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8.4, 6.4), sharex=False, constrained_layout=True)
+
+	# Window search summary
+	ax1.plot(win_tc, deltaA_win, color="k", linewidth=2.0)
+	ax1.axhline(0.0, color="0.7", linewidth=1.0)
+	ax1.set_title("window search (CV deltaA)")
+	ax1.set_ylabel("deltaA")
+	# Indicate chosen window on top as a bar.
+	y_top = float(np.nanmax(deltaA_win)) if int(deltaA_win.size) else 0.0
+	if not np.isfinite(y_top):
+		y_top = 0.0
+	ax1.plot([float(chosen_t0), float(chosen_t1)], [y_top, y_top], color="#d53f8c", linewidth=6.0, solid_capstyle="butt")
+
+	# Fixed plane over time
+	ax2.plot(tt, deltaA_fixed, color="k", linewidth=2.0, label="deltaA (fixed plane)")
+	ax2.plot(tt, A_fixed, color="0.35", linewidth=1.0, label="A")
+	ax2.plot(tt, A_shuf_fixed, color="0.65", linewidth=1.0, label="A_shuf")
+	ax2.axhline(0.0, color="0.7", linewidth=1.0)
+	ax2.axvspan(float(chosen_t0), float(chosen_t1), color="#d53f8c", alpha=0.12, linewidth=0)
+	# Top indicator bar inside this axes.
+	y2_top = float(np.nanmax(deltaA_fixed)) if int(deltaA_fixed.size) else 0.0
+	if not np.isfinite(y2_top):
+		y2_top = 0.0
+	ax2.plot([float(chosen_t0), float(chosen_t1)], [y2_top, y2_top], color="#d53f8c", linewidth=6.0, solid_capstyle="butt")
+	ax2.set_title("best-window plane scored across all time bins")
+	ax2.set_xlabel("time (s)")
+	ax2.set_ylabel("accuracy")
+	ax2.legend(frameon=False)
+
+	fig.suptitle(str(title))
+	for ax in (ax1, ax2):
+		for s in ("top", "right"):
+			ax.spines[s].set_visible(False)
+
+	if out_path is not None:
+		p = Path(out_path)
+		p.parent.mkdir(parents=True, exist_ok=True)
+		fig.savefig(p, dpi=220)
+		print(f"saved: {p}")
+	if bool(show):
+		plt.show()
+	else:
+		plt.close(fig)
+
+
+def plot_decode_accuracy_vs_time(
+	*,
+	t_sec: np.ndarray,
+	A: np.ndarray,
+	A_shuf: np.ndarray,
+	deltaA: np.ndarray,
+	title: str,
+	out_path: str | Path | None = None,
+	show: bool = True,
+) -> None:
+	import matplotlib.pyplot as plt
+
+	tt = np.asarray(t_sec, dtype=float)
+	A = np.asarray(A, dtype=float)
+	A_shuf = np.asarray(A_shuf, dtype=float)
+	deltaA = np.asarray(deltaA, dtype=float)
+	if tt.ndim != 1 or A.ndim != 1 or A_shuf.ndim != 1 or deltaA.ndim != 1:
+		raise ValueError("inputs must be 1D")
+
+	fig, ax = plt.subplots(figsize=(7.8, 4.4), constrained_layout=True)
+	ax.plot(tt, deltaA, color="k", linewidth=2.0, label="deltaA = A - A_shuf")
+	ax.plot(tt, A, color="0.35", linewidth=1.2, label="A")
+	ax.plot(tt, A_shuf, color="0.65", linewidth=1.2, label="A_shuf")
+	ax.axhline(0.0, color="0.7", linewidth=1.0)
+	ax.set_xlabel("time (s)")
+	ax.set_ylabel("accuracy")
+	ax.set_title(str(title))
+	ax.legend(frameon=False)
+	for s in ("top", "right"):
+		ax.spines[s].set_visible(False)
+	if out_path is not None:
+		p = Path(out_path)
+		p.parent.mkdir(parents=True, exist_ok=True)
+		fig.savefig(p, dpi=220)
+		print(f"saved: {p}")
+	if bool(show):
+		plt.show()
+	else:
+		plt.close(fig)
+
+
+def show_decoder_plane_3d(
+	*,
+	X: np.ndarray,
+	y: np.ndarray,
+	w: np.ndarray,
+	b: float,
+	dims: np.ndarray,
+	title: str,
+) -> None:
+	"""Show a 3D scatter with the linear decision plane."""
+	import matplotlib.pyplot as plt
+
+	X = np.asarray(X, dtype=float)
+	y = np.asarray(y, dtype=int).ravel()
+	w = np.asarray(w, dtype=float).ravel()
+	dims = np.asarray(dims, dtype=int).ravel()
+	if X.shape[1] != 3 or w.size != 3:
+		raise ValueError("X and w must be 3D")
+
+	fig = plt.figure(figsize=(7.6, 5.8))
+	ax = fig.add_subplot(111, projection="3d")
+
+	colors = np.where(y > 0, "#2b6cb0", "#d53f8c")
+	ax.scatter(X[:, 0], X[:, 1], X[:, 2], c=colors, s=16, alpha=0.55, linewidths=0)
+
+	# Plane: choose the axis with largest |w| to solve for.
+	axis = int(np.argmax(np.abs(w)))
+	axes_other = [i for i in range(3) if i != axis]
+	mins = np.nanmin(X, axis=0)
+	maxs = np.nanmax(X, axis=0)
+	pad = 0.05 * np.maximum(maxs - mins, 1e-6)
+	lims = [(float(mins[i] - pad[i]), float(maxs[i] + pad[i])) for i in range(3)]
+	grid_u = np.linspace(lims[axes_other[0]][0], lims[axes_other[0]][1], 18)
+	grid_v = np.linspace(lims[axes_other[1]][0], lims[axes_other[1]][1], 18)
+	U, V = np.meshgrid(grid_u, grid_v)
+	# w0*x0 + w1*x1 + w2*x2 + b = 0
+	# Solve for x_axis.
+	W_axis = float(w[axis])
+	if abs(W_axis) < 1e-12:
+		# Degenerate: don't draw plane.
+		pass
+	else:
+		Xplane = np.zeros_like(U)
+		if axis == 0:
+			# solve for x
+			x = (-float(b) - float(w[axes_other[0]]) * U - float(w[axes_other[1]]) * V) / W_axis
+			ax.plot_surface(x, U, V, alpha=0.20, color="0.2", linewidth=0, antialiased=True)
+		elif axis == 1:
+			# solve for y
+			yy = (-float(b) - float(w[axes_other[0]]) * U - float(w[axes_other[1]]) * V) / W_axis
+			ax.plot_surface(U, yy, V, alpha=0.20, color="0.2", linewidth=0, antialiased=True)
+		else:
+			# solve for z
+			z = (-float(b) - float(w[axes_other[0]]) * U - float(w[axes_other[1]]) * V) / W_axis
+			ax.plot_surface(U, V, z, alpha=0.20, color="0.2", linewidth=0, antialiased=True)
+
+	ax.set_xlabel(f"latent {int(dims[0])}")
+	ax.set_ylabel(f"latent {int(dims[1])}")
+	ax.set_zlabel(f"latent {int(dims[2])}")
+	ax.set_xticks([])
+	ax.set_yticks([])
+	ax.set_zticks([])
+	ax.set_title(str(title))
+	ax.set_xlim(*lims[0])
+	ax.set_ylim(*lims[1])
+	ax.set_zlim(*lims[2])
+	try:
+		ax.set_box_aspect((1, 1, 1))
+	except Exception:
+		pass
+	plt.show()
 
 
 def _safe_int(x: object, default: int) -> int:
@@ -655,9 +1235,46 @@ def show_latent_cloud_widget(ds: LatentsDataset) -> None:
 def main() -> None:
 	import sys
 
+	# Minimal CLI:
+	# - No args: inspect latest NPZ under csv_out/bgpfa_range_trial/models
+	# - One arg: inspect that NPZ
+	# - Add 'press' (or 'decode') anywhere: decode press vs no-press
+	# - Optional:
+	#   - Variable window (both edges move): winmin=<bins> winmax=<bins> step=<bins> lenstep=<bins>
+	#   - Shorthand: win=<bins> means winmin=winmax=<bins>
+	#   - Common: shuf=<n> splits=<k> reg=<float>
+	argv = [str(a) for a in sys.argv[1:]]
 	cli_npz: str | None = None
-	if len(sys.argv) >= 2 and str(sys.argv[1]).strip():
-		cli_npz = str(sys.argv[1]).strip()
+	for a in argv:
+		if a.lower().endswith(".npz"):
+			cli_npz = a
+			break
+	decode_press = any(str(a).strip().lower() == "press" for a in argv)
+	decode_mode = any(str(a).strip().lower() == "decode" for a in argv) or bool(decode_press)
+
+	def _cli_kv_int(key: str, default: int) -> int:
+		k = str(key).strip().lower()
+		for a in argv:
+			s = str(a).strip()
+			if "=" in s:
+				kk, vv = s.split("=", 1)
+				if str(kk).strip().lower() == k:
+					return _safe_int(vv, default)
+			if s.lower().startswith(k + ":"):
+				return _safe_int(s.split(":", 1)[-1], default)
+		return int(default)
+
+	def _cli_kv_float(key: str, default: float) -> float:
+		k = str(key).strip().lower()
+		for a in argv:
+			s = str(a).strip()
+			if "=" in s:
+				kk, vv = s.split("=", 1)
+				if str(kk).strip().lower() == k:
+					return _safe_float(vv, default)
+			if s.lower().startswith(k + ":"):
+				return _safe_float(s.split(":", 1)[-1], default)
+		return float(default)
 
 	if NPZ_PATH is None:
 		base = Path("csv_out") / "bgpfa_range_trial" / "models"
@@ -677,11 +1294,146 @@ def main() -> None:
 	trial_max = int(np.max(ds.trial_nums))
 	print(f"Loaded: {npz_path}")
 	print(f"Trials in file: {trial_min}-{trial_max} (n_trials={int(ds.trial_nums.size)})")
+	if decode_mode or MODE == "decode":
+		if not bool(decode_press):
+			raise ValueError("Decode mode requires 'press' flag (press vs no-press)")
+		# Decode using ARD top-3 dims.
+		ordr = np.asarray(ds.order, dtype=int)
+		dims = ordr[:3] if int(ordr.size) >= 3 else np.array([0, 1, 2], dtype=int)
+		y = np.asarray(ds.press_mask, dtype=int)
+		win_bins = _cli_kv_int("win", 5)
+		win_min_bins = _cli_kv_int("winmin", -1)
+		win_max_bins = _cli_kv_int("winmax", -1)
+		step_bins = _cli_kv_int("step", 1)
+		len_step_bins = _cli_kv_int("lenstep", 1)
+		n_shuffles = _cli_kv_int("shuf", 50)
+		n_splits = _cli_kv_int("splits", 5)
+		reg = _cli_kv_float("reg", 1e-6)
+		seed = _cli_kv_int("seed", 0)
+
+		# Variable-window search only.
+		# Defaults: if winmin/winmax not provided, use win as shorthand for winmin=winmax.
+		if int(win_min_bins) <= 0 and int(win_max_bins) <= 0:
+			win_min_bins = int(max(1, int(win_bins)))
+			win_max_bins = int(win_min_bins)
+		elif int(win_min_bins) <= 0:
+			win_min_bins = int(max(1, int(win_bins)))
+		elif int(win_max_bins) <= 0:
+			win_max_bins = int(max(int(win_min_bins), int(win_bins)))
+
+		(
+			win_t0,
+			win_t1,
+			win_tc,
+			win_len,
+			A_win,
+			A_shuf_win,
+			deltaA_win,
+		) = decode_press_window_search_variable(
+			ds.lat_mu,
+			y=y,
+			dims=dims,
+			t_sec=ds.t_sec,
+			min_window_bins=int(win_min_bins),
+			max_window_bins=int(win_max_bins),
+			n_splits=int(n_splits),
+			n_shuffles=int(n_shuffles),
+			reg=float(reg),
+			random_seed=int(seed),
+			start_step_bins=int(step_bins),
+			len_step_bins=int(max(1, len_step_bins)),
+		)
+
+		best_w = int(np.nanargmax(deltaA_win)) if int(deltaA_win.size) else 0
+		chosen_t0 = float(win_t0[best_w])
+		chosen_t1 = float(win_t1[best_w])
+		chosen_len = int(win_len[best_w]) if int(win_len.size) else int(win_bins)
+		win_desc = (
+			f"winmin={int(win_min_bins)} winmax={int(win_max_bins)} "
+			f"step={int(step_bins)} lenstep={int(max(1, len_step_bins))} | "
+		)
+		msg = (
+			"Decode target: press vs no-press | "
+			+ f"dims={dims.tolist()} | "
+			+ win_desc
+			+ f"best_window=[{chosen_t0:.3f},{chosen_t1:.3f}]s (bins={chosen_len}) (deltaA={float(deltaA_win[best_w]):.4f})"
+		)
+		print(msg)
+
+		# Fit a final plane on the chosen window using all trials (visualization + fixed-plane scoring).
+		# Use equal priors for a more intuitive midplane cut.
+		# Map chosen_t0/t1 back to indices by nearest matches in ds.t_sec.
+		tt = np.asarray(ds.t_sec, dtype=float).ravel()
+		if int(tt.size) != int(ds.lat_mu.shape[1]):
+			tt = np.arange(int(ds.lat_mu.shape[1]), dtype=float)
+		# Recompute best window in index space to avoid floating point matching issues.
+		T = int(ds.lat_mu.shape[1])
+		# Re-enumerate windows in the same order as decode_press_window_search_variable.
+		minL = int(max(1, int(win_min_bins)))
+		maxL = int(max(minL, int(win_max_bins)))
+		maxL = int(min(maxL, T))
+		windows = []
+		for L in range(int(minL), int(maxL) + 1, int(max(1, len_step_bins))):
+			for t0 in range(0, int(T) - int(L) + 1, int(max(1, step_bins))):
+				windows.append((int(t0), int(t0 + L)))
+		best_t0, best_t1 = windows[int(best_w)] if windows else (0, int(T))
+		win_bins_eff = int(best_t1 - best_t0)
+		Xw_best = np.mean(np.asarray(ds.lat_mu[:, best_t0:best_t1, dims], dtype=float), axis=1)
+		w, b = _fit_lda_binary(Xw_best, y, reg=float(reg), prior="equal")
+
+		A_fixed, A_shuf_fixed, deltaA_fixed = score_fixed_plane_over_time(
+			ds.lat_mu,
+			y=y,
+			dims=dims,
+			w=w,
+			b=b,
+			n_shuffles=int(max(50, n_shuffles)),
+			random_seed=int(seed),
+		)
+
+		# Export combined plot (window search + fixed-plane accuracy over time).
+		stem = npz_path.stem
+		out_plot = npz_path.parent / f"{stem}_decode_press_windowed_fixedplane.png"
+		plot_window_search_and_fixed_plane(
+			t_sec=ds.t_sec,
+			win_t0=win_t0,
+			win_t1=win_t1,
+			win_tc=win_tc,
+			deltaA_win=deltaA_win,
+			A_fixed=A_fixed,
+			A_shuf_fixed=A_shuf_fixed,
+			deltaA_fixed=deltaA_fixed,
+			chosen_t0=float(tt[best_t0]),
+			chosen_t1=float(tt[best_t1 - 1]) if best_t1 - 1 < int(tt.size) else float(tt[-1]),
+			title=(
+				f"Press decode | dims={dims.tolist()} | winmin={int(win_min_bins)} winmax={int(win_max_bins)} "
+				f"step={int(step_bins)} lenstep={int(max(1, len_step_bins))}"
+			),
+			out_path=out_plot,
+			show=False,
+		)
+
+		# 3D plane widget uses window-mean points (one point per trial).
+		best_time_center = float(tt[int(best_t0 + (win_bins_eff - 1) // 2)])
+		show_decoder_plane_3d(
+			X=Xw_best,
+			y=y,
+			w=w,
+			b=b,
+			dims=dims,
+			title=(
+				f"Decoder plane (window-mean) centered at t={best_time_center:.3f}s | winlen={win_bins_eff} | dims={dims.tolist()}"
+				+ f" | winmin={int(win_min_bins)} winmax={int(win_max_bins)}"
+				+ f" step={int(step_bins)} lenstep={int(max(1, len_step_bins))}"
+			),
+		)
+		return
+
 	if MODE in ("inspect", "view_model"):
 		show_latent_cloud_widget(ds)
 		return
 	if MODE == "decode":
-		raise NotImplementedError("MODE='decode' is not implemented yet (this file is currently pre-decoder only).")
+		raise ValueError("MODE='decode' requires CLI flag 'press'")
 	raise NotImplementedError(f"Unknown MODE={MODE!r}")
 
 
