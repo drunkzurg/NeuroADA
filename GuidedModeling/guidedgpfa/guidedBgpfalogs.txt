@@ -1,0 +1,153 @@
+guidedBgpfa logs (append-only)
+run	eval	steps	score	best	win	len_bins	dims
+
+# RUN	PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	csv=..\csv_out\PFC_str_6.csv	rat_id=7	trials=[50,150]	ds=plus	t=-1..3.5
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	1	20	0.0669935	-inf	(3.200,3.450)	6	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	2	40	0.133442	0.0669935	(-0.350,-0.050)	7	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	3	60	0.0709831	0.133442	(-0.200,0.100)	7	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	4	80	0.0669798	0.133442	(2.350,2.750)	9	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	5	100	0.0706563	0.133442	(-0.900,-0.800)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	6	120	0.0776416	0.133442	(0.350,0.750)	9	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	7	140	0.0844635	0.133442	(0.200,0.650)	10	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	8	160	0.105678	0.133442	(0.200,0.650)	10	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	9	180	0.103717	0.133442	(0.200,0.650)	10	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	10	200	0.0846541	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	11	220	0.0979167	0.133442	(0.200,0.650)	10	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	12	240	0.0994281	0.133442	(0.200,0.650)	10	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	13	260	0.0975763	0.133442	(0.200,0.650)	10	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	14	280	0.086152	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	15	300	0.0839597	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	16	320	0.084409	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	17	340	0.0859205	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	18	360	0.0893519	0.133442	(0.100,0.300)	5	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	19	380	0.0880038	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	20	400	0.0859069	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	21	420	0.0920479	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	22	440	0.0857979	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	23	460	0.0858524	0.133442	(0.050,0.300)	6	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	24	480	0.0860294	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	25	500	0.100327	0.133442	(0.050,0.300)	6	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	26	520	0.0959695	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	27	540	0.106454	0.133442	(0.050,0.300)	6	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	28	560	0.0861383	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	29	580	0.108415	0.133442	(0.050,0.300)	6	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	30	600	0.0842865	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	31	620	0.103118	0.133442	(0.150,0.300)	4	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	32	640	0.0822032	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	33	660	0.0921569	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	34	680	0.0842865	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	35	700	0.0870779	0.133442	(2.950,3.400)	10	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	36	720	0.104248	0.133442	(0.050,0.300)	6	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	37	740	0.104657	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	38	760	0.0838916	0.133442	(0.050,0.300)	6	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	39	780	0.0842865	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	40	800	0.084055	0.133442	(2.850,2.950)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	41	820	0.0880583	0.133442	(0.050,0.300)	6	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	42	840	0.0835103	0.133442	(0.150,0.300)	4	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	43	860	0.104493	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	44	880	0.0847358	0.133442	(0.100,0.250)	4	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	45	900	0.10241	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	46	920	0.0840005	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	47	940	0.0859749	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	48	960	0.0859749	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	49	980	0.0988154	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	50	1000	0.0880447	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	51	1020	0.0985839	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	52	1040	0.0960784	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	53	1060	0.102519	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	54	1080	0.0881672	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	55	1100	0.0804466	0.133442	(0.100,0.250)	4	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	56	1120	0.0860839	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	57	1140	0.0859613	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	58	1160	0.089774	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	59	1180	0.0840005	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	60	1200	0.0936002	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	61	1220	0.0840005	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	62	1240	0.0938725	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	63	1260	0.0840005	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	64	1280	0.0917892	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	65	1300	0.0921024	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	66	1320	0.0916258	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	67	1340	0.0895833	0.133442	(3.050,3.200)	4	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	68	1360	0.094213	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	69	1380	0.0917484	0.133442	(0.150,0.250)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	70	1400	0.0958333	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	71	1420	0.0920888	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	72	1440	0.0938317	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	73	1460	0.0940496	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	74	1480	0.0977533	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	75	1500	0.0892429	0.133442	(3.000,3.100)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	76	1520	0.112377	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	77	1540	0.0940496	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	78	1560	0.108456	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	79	1580	0.0862337	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	80	1600	0.108796	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	81	1620	0.0966912	0.133442	(3.000,3.200)	5	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	82	1640	0.1125	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	83	1660	0.0939406	0.133442	(0.150,0.250)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	84	1680	0.110539	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	85	1700	0.0939406	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	86	1720	0.106836	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	87	1740	0.0922386	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	88	1760	0.110417	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	89	1780	0.1125	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	90	1800	0.104752	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	91	1820	0.0976443	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	92	1840	0.110539	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	93	1860	0.108674	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	94	1880	0.08878	0.133442	(3.000,3.100)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	95	1900	0.0917484	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	96	1920	0.108565	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	97	1940	0.0938181	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	98	1960	0.108565	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	99	1980	0.110294	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	100	2000	0.0927015	0.133442	(3.000,3.100)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	101	2020	0.0956836	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	102	2040	0.0956699	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	103	2060	0.0854167	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	104	2080	0.0977533	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	105	2100	0.110539	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	106	2120	0.0886574	0.133442	(3.000,3.100)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	107	2140	0.095207	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	108	2160	0.0898965	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	109	2180	0.0911629	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	110	2200	0.0918573	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	111	2220	0.095207	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	112	2240	0.0884259	0.133442	(3.000,3.100)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	113	2260	0.0912854	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	114	2280	0.10158	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	115	2300	0.095207	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	116	2320	0.0992647	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	117	2340	0.0895425	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	118	2360	0.0913943	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	119	2380	0.0930964	0.133442	(3.000,3.150)	4	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	120	2400	0.092579	0.133442	(3.000,3.100)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	121	2420	0.0975218	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	122	2440	0.0914216	0.133442	(3.050,3.150)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	123	2460	0.0993736	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	124	2480	0.0884395	0.133442	(0.100,0.400)	7	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	125	2500	0.0976443	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	126	2520	0.102151	0.133442	(0.050,0.500)	10	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	127	2540	0.0945534	0.133442	(0.100,0.400)	7	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	128	2560	0.0906046	0.133442	(3.000,3.100)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	129	2580	0.100994	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	130	2600	0.0917347	0.133442	(0.050,0.300)	6	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	131	2620	0.103867	0.133442	(0.100,0.450)	8	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	132	2640	0.0926879	0.133442	(3.000,3.100)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	133	2660	0.0893927	0.133442	(0.100,0.500)	9	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	134	2680	0.0827614	0.133442	(3.000,3.100)	3	0,3,2
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	ABORT	abort_requested
+# RUN	PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	csv=..\csv_out\PFC_str_6.csv	rat_id=7	trials=[50,150]	ds=plus	t=-1..3.5
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	1	20	0.119812	0	0	(-0.150,-0.050)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	2	40	0.0733932	0	0	(2.200,2.300)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	3	60	0.0998911	0	1	(0.300,0.650)	8	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	4	80	0.0718001	0	0	(2.100,2.300)	5	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	5	100	0.0626362	0	1	(-0.350,-0.150)	5	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	6	120	0.0706699	0	2	(0.100,0.350)	6	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	7	140	0.0783497	0	0	(0.050,0.300)	6	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	8	160	0.0786901	0	0	(0.050,0.300)	6	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	9	180	0.0792484	0	0	(0.150,0.250)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	10	200	0.0811002	0	0	(0.150,0.250)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	11	220	0.077165	0	0	(0.150,0.250)	3	0,2,3
+PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	ABORT	abort_requested
+# RUN	PFC_str_6_rat7_trials50-150_plus_guided_bgpfa	csv=..\csv_out\PFC_str_6.csv	rat_id=7	trials=[50,150]	ds=plus	t=-1..3.5

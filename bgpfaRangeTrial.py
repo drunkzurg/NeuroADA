@@ -214,12 +214,10 @@ def filter_by_trial_type(df: pd.DataFrame, mode: str) -> pd.DataFrame:
 		return df
 	raise ValueError(f"Unknown DS_TRIAL_TYPE={mode!r}; expected plus/minus/both")
 
-
 def assign_cell_ids(df: pd.DataFrame) -> pd.DataFrame:
 	"""Assign a within-rat `cell_id` using *trial_num reset* semantics.
 
 	We intentionally ignore `unit_id`.
-
 	Rule:
 	- Within each rat, rows are assumed to be ordered by acquisition/file order.
 	- A new cell block starts whenever trial_num *resets* (i.e., decreases compared
@@ -240,7 +238,6 @@ def assign_cell_ids(df: pd.DataFrame) -> pd.DataFrame:
 		cell_ids = np.cumsum(starts)
 		df.loc[idx, "cell_id"] = cell_ids.astype(int)
 	return df
-
 
 def estimate_sigma_from_trials(
 	Y_trials: np.ndarray,
