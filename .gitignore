@@ -1,4 +1,10 @@
 legacy/
 
+/.venv/
+
 *.tmp
 ~$*.docx
+
+Harris et al 2025.pdf
+
+Neuronal Data.zip
