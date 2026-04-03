@@ -1,26 +1,26 @@
-"""guidedBgpfa.py — decoder-guided bGPFA (SCAFFOLD)
+"""guidedBgpfa.py — decoder-guided bGPFA (self-contained)
 
 This module is a *single-program* entrypoint intended to:
 1) Build the trial-range tensor with this project's semantics.
 2) Fit bGPFA (mgplvm-pytorch) with chosen hyperparameters.
 3) Run a simple linear decoder on inferred latents.
 
-Important: this is a scaffold only. The core functions raise
-NotImplementedError until we implement them in the next step.
+Checkpoint/export semantics
+---------------------------
+This script does NOT checkpoint by "best decoder score".
 
-Design goals
-------------
-- No command-line args; configure via top-level parameters below.
-- Explicit "mode" routing:
-    - decode_press
-    - decode_condition
-    - decode_cue
-- Support multiple datasets via multiple CSV paths.
+It exports exactly one checkpoint per run, chosen by the stop condition:
+- Plateau stop: export the last model at plateau end
+- Dip stop: export the model right before the dip starts (first decreasing eval)
+- Otherwise: export the last eval at max_steps
+
+Example cli: python guidedBgpfa.py PFC_con_6.csv --mode decode_press --rat-id 1 --tmin 0.5 --tmax 3.5
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import argparse
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -34,44 +34,21 @@ import matplotlib.pyplot as plt
 
 
 # ============================================================
-# Top-level parameters (NO CLI)
+# Defaults (CLI overrides a small subset)
 # ============================================================
 
-MODE: Literal["decode_press", "decode_condition", "decode_cue"] = "decode_press"
-
-# How many CSVs from CSV_PATHS to run (in order).
-SUBJECTS: int = 1
-CSV_PATHS: list[str] = [
-	# r"..\csv_out\PFC_con_6.csv",
-	r"..\csv_out\PFC_str_6.csv",
-]
+DEFAULT_MODE: Literal["decode_press", "decode_condition", "decode_cue"] = "decode_press"
+DEFAULT_CSV_PATHS: list[str] = ["../csv_out/PFC_con_6.csv"]
 
 # Trial-range selection / semantics
-#
-# RAT_ID is selected *from inside each CSV*. This supports the reality that a
-# CSV can contain multiple rats.
-#
-# If a CSV contains multiple rat_id values and RAT_ID is None, the run will
-# error and print the available rat_id values.
-RAT_ID: int | None = 7
+DEFAULT_RAT_ID: int | None = 1
 TRIAL_MIN: int = 50
 TRIAL_MAX: int = 150
 DS_TRIAL_TYPE: Literal["plus", "minus", "both"] = "plus"
 
 # Optional time window (seconds; applied after tensor building)
-TMIN_SEC: float | None = -1
-TMAX_SEC: float | None = 3.5
-
-# Guided training logging / abort controls
-# - Logging: appends one line per decoder eval to a run-specific .log file.
-# - Abort: after a decoder eval, you can either:
-#     - press ABORT_KEY in the terminal (Windows only), OR
-#     - create a flag file at ABORT_FLAG_PATH (checked after each eval)
-#   Training stops cleanly and exports plots/NPZ based on the best checkpoint so far.
-ENABLE_KEY_ABORT: bool = True
-ABORT_KEY: str = "q"
-# Note: path is relative to the directory containing this script (GuidedModeling/).
-ABORT_FLAG_PATH: str = "guidedgpfa/ABORT_GUIDED.flag"
+DEFAULT_TMIN_SEC: float | None = 0.5
+DEFAULT_TMAX_SEC: float | None = 3.5
 
 # Output directory (relative to this script). All run artifacts are written here.
 OUTPUT_DIR: str = "guidedgpfa"
@@ -100,8 +77,8 @@ class BgpfaConfig:
 	d_fit: int = 5
 	ell0_bins: float = 4.0
 	rho: float = 2.0
-	max_steps: int = 10000
-	n_mc: int = 100
+	max_steps: int = 7000
+	n_mc: int = 20
 	lrate: float = 3e-2
 	ard: bool = True
 	learn_sigma: bool = False
@@ -112,20 +89,17 @@ class BgpfaConfig:
 	sigma_agg: Literal["rms", "mean"] = "rms"
 
 	# Decoder-guided training (minimal early stop)
-	# We train in chunks of `steps_per_eval`, evaluate decoder each chunk, and stop
-	# when deltaA plateaus/declines.
-	steps_per_eval: int = 100
-	# Plateau rule: require >= plateau_rel relative improvement to reset patience.
-	# Example: plateau_rel=0.02 => improvements smaller than 2% count as "no improve".
-	plateau_rel: float = 0.04
-	# Only consider plateau-based early stopping once the best guidance score
-	# reaches at least this absolute level (helps avoid false plateaus near 0).
-	plateau_min_score: float = 0.15
-	# (legacy/secondary) absolute improvement floor (used only when best_score ~ 0).
-	min_improve: float = 1e-3
-	patience_evals: int = 10
-	decline_patience: int = 5
-	score_mode: Literal["peak", "mean_task"] = "peak"
+	# We evaluate the decoder every `steps_per_eval` training iterations.
+	# Export/stopping rules:
+	# - plateau: export the last model at plateau end
+	# - dip: export the model right BEFORE the dip starts (first decreasing eval)
+	steps_per_eval: int = 40
+	# Plateau rule is based on consecutive *small improvements* between evals.
+	plateau_rel: float = 0.01
+	# Only consider plateau-based early stopping once scores are meaningfully above 0.
+	plateau_min_score: float = 0.05
+	patience_evals: int = 20
+	decline_patience: int = 15
 
 
 # ============================================================
@@ -156,10 +130,6 @@ class DecoderConfig:
 	# "manual"   => use dims_manual
 	dims_mode: Literal["ard_top3", "manual"] = "ard_top3"
 	dims_manual: tuple[int, int, int] = (0, 1, 2)
-
-	# Optional: task window (seconds) for score_mode="mean_task"
-	task_tmin_sec: float | None = None
-	task_tmax_sec: float | None = None
 
 
 @dataclass(frozen=True)
@@ -263,12 +233,10 @@ def build_trial_range_tensor_for_subject(*, subject: SubjectSpec, selection: Tri
 	# Determine rat_id to use (selected from inside the CSV).
 	rat_ids = sorted({int(x) for x in df["rat_id"].unique().tolist()})
 	rat_id = subject.rat_id
-	if rat_id is None and RAT_ID is not None:
-		rat_id = int(RAT_ID)
 	if rat_id is None:
 		if len(rat_ids) != 1:
 			raise ValueError(
-				"CSV contains multiple rat_id values; set RAT_ID (or SubjectSpec.rat_id) to disambiguate: "
+				"CSV contains multiple rat_id values; set --rat-id (or SubjectSpec.rat_id) to disambiguate: "
 				+ str(rat_ids)
 			)
 		rat_id = int(rat_ids[0])
@@ -402,16 +370,15 @@ def fit_bgpfa_guided(
 	dec_cfg: DecoderConfig,
 	log_path: Path | None = None,
 	log_prefix: str | None = None,
-	abort_flag_path: Path | None = None,
-	enable_key_abort: bool | None = None,
-	abort_key: str | None = None,
+	checkpoint_dir: Path | None = None,
+	checkpoint_stem: str | None = None,
 ) -> BgpfaFitResult:
 	"""Fit bGPFA and return latents + metadata.
 
 	Implementation will likely reuse logic from bgpfaRangeTrial.py (sigma estimate,
 	mgplvm initialization, ARD ordering, and posterior latent extraction).
 	"""
-	# This function now performs decoder-guided training and returns the BEST checkpoint.
+	# This function performs decoder-guided training and returns the EXPORTED checkpoint.
 	# We do not do a train/val split here (minimal); decoder feedback is computed on all trials.
 
 	if Y_trials.ndim != 3:
@@ -463,19 +430,18 @@ def fit_bgpfa_guided(
 		rel_scale=float(cfg.rho),
 	).to(device)
 
-	# Guided training loop: train in chunks, evaluate decoder each chunk.
-	steps_per_eval = int(max(10, cfg.steps_per_eval))
-	max_steps = int(max(steps_per_eval, cfg.max_steps))
+	# Guided training: IMPORTANT mgplvm detail
+	# mgplvm.crossval.train_model delegates to mgplvm.optimisers.svgp.fit, which
+	# instantiates a NEW torch optimizer each call. Therefore calling train_model
+	# repeatedly in chunks resets optimizer state (Adam momentum / LR schedule).
+	# To keep behavior comparable to bgpfaRangeTrial.py, we call train_model ONCE
+	# and perform periodic decoder eval via the callback.
+	steps_per_eval = int(max(1, cfg.steps_per_eval))
+	max_steps = int(max(1, cfg.max_steps))
 
-	# Logging / abort config.
+	# Logging config.
 	log_path = Path(log_path) if log_path is not None else None
 	log_prefix = str(log_prefix) if log_prefix is not None else ""
-	abort_flag_path = Path(abort_flag_path) if abort_flag_path is not None else None
-	if enable_key_abort is None:
-		enable_key_abort = bool(ENABLE_KEY_ABORT)
-	if abort_key is None:
-		abort_key = str(ABORT_KEY)
-	abort_key = str(abort_key or "").strip()[:1].lower()
 
 	def _log_line(msg: str) -> None:
 		if log_path is None:
@@ -484,36 +450,31 @@ def fit_bgpfa_guided(
 		with open(log_path, "a", encoding="utf-8") as f:
 			f.write(msg.rstrip("\n") + "\n")
 
-	def _abort_requested() -> bool:
-		# File-based abort (portable).
-		if abort_flag_path is not None and abort_flag_path.exists():
-			return True
-		# Key-based abort (Windows only).
-		if not bool(enable_key_abort):
-			return False
-		try:
-			import msvcrt  # type: ignore
-			if msvcrt.kbhit():
-				ch = msvcrt.getwch()
-				return str(ch).strip().lower() == abort_key
-		except Exception:
-			return False
-		return False
+	checkpoint_dir = Path(checkpoint_dir) if checkpoint_dir is not None else None
+	checkpoint_stem = str(checkpoint_stem).strip() if checkpoint_stem is not None else ""
+	ckpt_export_path: Path | None = None
+	if checkpoint_dir is not None and checkpoint_stem:
+		checkpoint_dir.mkdir(parents=True, exist_ok=True)
+		ckpt_export_path = checkpoint_dir / f"{checkpoint_stem}_ckpt_export.pt"
 
-	best_score = -np.inf
-	best_steps = 0
-
-	plateau_last_state = None
-	plateau_last_steps = 0
-	plateau_last_score = -np.inf
-
-	dip_pre_state = None
-	dip_pre_steps = 0
-	dip_pre_score = -np.inf
-
-	no_improve = 0
+	plateau_streak = 0
 	decline_streak = 0
-	prev_score = -np.inf
+	prev_eval_score: float | None = None
+	prev_eval_steps: int | None = None
+	prev_eval_state: dict[str, object] | None = None
+
+	last_eval_score: float | None = None
+	last_eval_steps: int | None = None
+	last_eval_state: dict[str, object] | None = None
+
+	pre_dip_score: float | None = None
+	pre_dip_steps: int | None = None
+	pre_dip_state: dict[str, object] | None = None
+
+	export_score: float | None = None
+	export_steps: int | None = None
+	export_state: dict[str, object] | None = None
+	export_reason: str | None = None
 
 	steps_hist: list[int] = []
 	eval_idx_hist: list[int] = []
@@ -524,7 +485,7 @@ def fit_bgpfa_guided(
 	chosen_len_hist: list[int] = []
 
 	# Use a cheaper decoder during training guidance to keep runtime reasonable.
-	# Final decode (after best checkpoint) uses the full dec_cfg.
+	# Final decode (after export checkpoint) uses the full dec_cfg.
 	guidance_dec_cfg = DecoderConfig(
 		min_window_bins=int(dec_cfg.min_window_bins),
 		max_window_bins=int(dec_cfg.max_window_bins),
@@ -536,30 +497,45 @@ def fit_bgpfa_guided(
 		seed=int(dec_cfg.seed),
 		dims_mode=dec_cfg.dims_mode,
 		dims_manual=dec_cfg.dims_manual,
-		task_tmin_sec=dec_cfg.task_tmin_sec,
-		task_tmax_sec=dec_cfg.task_tmax_sec,
 	)
 
-	total_steps = 0
+	def _state_dict_cpu() -> dict[str, object]:
+		return {k: v.detach().cpu().clone() for (k, v) in mod.state_dict().items()}
 
-	eval_idx = 0
-	aborted = False
-	abort_reason: str | None = None
-	prev_model_state = None
-	while total_steps < max_steps:
-		# Save the pre-chunk state for dip-window grounding (first before dip) and for later restore.
-		current_state = {k: v.detach().cpu().clone() for (k, v) in mod.state_dict().items()}
-		# Train chunk.
-		chunk_steps = int(min(steps_per_eval, max_steps - total_steps))
-		train_ps = mgp.crossval.training_params(
-			max_steps=int(chunk_steps),
-			n_mc=int(cfg.n_mc),
-			lrate=float(cfg.lrate),
-			callback=None,
-			print_every=np.nan,
-		)
-		_ = mgp.crossval.train_model(mod, data, train_ps)
-		total_steps += int(chunk_steps)
+	def _save_export_ckpt(path: Path | None, *, reason: str, steps: int, score: float | None, state: dict[str, object]) -> None:
+		if path is None:
+			return
+		payload = {
+			"reason": str(reason),
+			"steps": int(steps),
+			"score": (float(score) if score is not None and np.isfinite(score) else None),
+			"state_dict": state,
+			"init": {
+				"n_cells": int(n_cells),
+				"T": int(T),
+				"d_fit": int(cfg.d_fit),
+				"n_trials": int(n_trials),
+				"ell0_bins": float(cfg.ell0_bins),
+				"rho": float(cfg.rho),
+				"ard": bool(cfg.ard),
+				"learn_sigma": bool(cfg.learn_sigma),
+			},
+			"sigma_cells": np.asarray(sigma_cells, dtype=float),
+			"cfg": asdict(cfg),
+		}
+		path.parent.mkdir(parents=True, exist_ok=True)
+		torch.save(payload, path)
+
+	def _stop_cb(mod_cb, i: int, loss_val) -> bool:
+		nonlocal plateau_streak, decline_streak
+		nonlocal prev_eval_score, prev_eval_steps, prev_eval_state
+		nonlocal last_eval_score, last_eval_steps, last_eval_state
+		nonlocal pre_dip_score, pre_dip_steps, pre_dip_state
+		nonlocal export_score, export_steps, export_state, export_reason
+		step = int(i) + 1
+		# Only evaluate decoder at the configured cadence OR on the final step.
+		if (step % int(steps_per_eval) != 0) and (step != int(max_steps)):
+			return False
 
 		# Extract latents + ARD order.
 		lat_mu = mod.lat_dist.lat_mu.detach().cpu().numpy().astype(float)  # (n_trials,T,d)
@@ -574,27 +550,66 @@ def fit_bgpfa_guided(
 			y=np.asarray(press_mask, dtype=int),
 			dims=dims,
 			cfg=guidance_dec_cfg,
+			compute_fixed_plane=False,
 		)
-		score = float(_compute_guidance_score(dec_tmp=dec_tmp, bgpfa_cfg=cfg, dec_cfg=guidance_dec_cfg))
+		score = float(dec_tmp.dec_score)
 
-		eval_idx += 1
+		state_now = _state_dict_cpu()
+		last_eval_state = dict(state_now)
+		last_eval_steps = int(step)
+		last_eval_score = float(score)
+
+		# Update history.
+		eval_idx = int(len(eval_idx_hist) + 1)
 		eval_idx_hist.append(int(eval_idx))
-		steps_hist.append(int(total_steps))
-		passes_hist.append(float(total_steps))  # full-batch: 1 step ~ 1 dataset pass
+		steps_hist.append(int(step))
+		passes_hist.append(float(step))
 		score_hist.append(float(score))
 		chosen_t0_hist.append(float(dec_tmp.chosen_window[0]))
 		chosen_t1_hist.append(float(dec_tmp.chosen_window[1]))
 		chosen_len_hist.append(int(dec_tmp.chosen_window_len_bins))
 
+		# Plateau + dip logic uses successive eval-to-eval changes.
+		if prev_eval_score is not None and prev_eval_steps is not None and prev_eval_state is not None:
+			# Dip tracking.
+			if float(score) < float(prev_eval_score):
+				decline_streak = int(decline_streak + 1)
+				plateau_streak = 0
+				if int(decline_streak) == 1:
+					pre_dip_state = dict(prev_eval_state)
+					pre_dip_steps = int(prev_eval_steps)
+					pre_dip_score = float(prev_eval_score)
+			else:
+				decline_streak = 0
+				pre_dip_state = None
+				pre_dip_steps = None
+				pre_dip_score = None
+
+			# Plateau tracking (non-decreasing, small improvement).
+			if (
+				float(score) >= float(prev_eval_score)
+				and float(score) >= float(cfg.plateau_min_score)
+				and float(prev_eval_score) >= float(cfg.plateau_min_score)
+			):
+				den = float(max(1e-6, abs(float(prev_eval_score))))
+				rel_improve = float(score - prev_eval_score) / den
+				if float(rel_improve) < float(cfg.plateau_rel):
+					plateau_streak = int(plateau_streak + 1)
+				else:
+					plateau_streak = 0
+			else:
+				plateau_streak = 0
+
+		# Log AFTER updating plateau/decline so columns reflect current state.
 		_log_line(
 			"\t".join(
 				[
 					str(log_prefix),
 					str(int(eval_idx)),
-					str(int(total_steps)),
+					str(int(step)),
 					f"{float(score):.6g}",
-					f"{int(no_improve)}",
-					f"{int(decline_streak)}",
+					str(int(plateau_streak)),
+					str(int(decline_streak)),
 					f"({float(dec_tmp.chosen_window[0]):.3f},{float(dec_tmp.chosen_window[1]):.3f})",
 					str(int(dec_tmp.chosen_window_len_bins)),
 					f"{int(dims[0])},{int(dims[1])},{int(dims[2])}",
@@ -602,102 +617,67 @@ def fit_bgpfa_guided(
 			)
 		)
 
-		# Checkpointing.
-		# Improvement threshold uses relative criterion by default.
-		if not np.isfinite(best_score):
-			improve_thresh = -np.inf
-		else:
-			den = float(max(1e-6, abs(float(best_score))))
-			improve_thresh = float(best_score) + float(cfg.plateau_rel) * den
-			# For very small best_score, fall back to a tiny absolute threshold.
-			improve_thresh = float(max(improve_thresh, float(best_score) + float(cfg.min_improve)))
-
-		if float(score) > float(improve_thresh):
-			best_score = float(score)
-			best_steps = int(total_steps)
-			no_improve = 0
-			decline_streak = 0
-		else:
-			# Plateau counting is disabled until best_score is "meaningfully" above 0.
-			# This avoids false plateau early-stops from tiny/noisy decoder scores.
-			if float(best_score) >= float(cfg.plateau_min_score):
-				no_improve += 1
-				# Track last plateau state (ending state in plateau)
-				plateau_last_state = {k: v.detach().cpu().clone() for (k, v) in mod.state_dict().items()}
-				plateau_last_steps = int(total_steps)
-				plateau_last_score = float(score)
-			else:
-				no_improve = 0
-
-			# Decline detection and pre-dip checkpoint.
-			if score < prev_score:
-				if decline_streak == 0 and prev_model_state is not None:
-					dip_pre_state = prev_model_state
-					dip_pre_steps = int(total_steps - chunk_steps)
-					dip_pre_score = float(prev_score)
-				decline_streak = int(decline_streak + 1)
-			else:
-				decline_streak = 0
-		prev_score = float(score)
-
-		# Abort check AFTER logging/checkpointing so we capture the latest eval.
-		if _abort_requested():
-			aborted = True
-			abort_reason = "abort_requested"
-			_log_line(f"{str(log_prefix)}\tABORT\tabort_requested")
-			break
+		# Update previous eval snapshot for next comparison.
+		prev_eval_score = float(score)
+		prev_eval_steps = int(step)
+		prev_eval_state = dict(last_eval_state)
 
 		# Stopping rules.
-		# Plateau stop only after reaching plateau_min_score.
-		if float(best_score) >= float(cfg.plateau_min_score) and int(no_improve) >= int(cfg.patience_evals):
-			break
+		if int(plateau_streak) >= int(cfg.patience_evals):
+			export_state = dict(last_eval_state)
+			export_steps = int(step)
+			export_score = float(score)
+			export_reason = "plateau_end"
+			return True
 		if int(decline_streak) >= int(cfg.decline_patience):
-			break
+			if pre_dip_state is not None and pre_dip_steps is not None:
+				export_state = dict(pre_dip_state)
+				export_steps = int(pre_dip_steps)
+				export_score = float(pre_dip_score) if pre_dip_score is not None else None
+				export_reason = "pre_dip"
+			else:
+				export_state = dict(last_eval_state)
+				export_steps = int(step)
+				export_score = float(score)
+				export_reason = "dip_fallback_last"
+			return True
 
-		# Keep last model state for recovery before next chunk.
-		prev_model_state = current_state
+		return False
 
-	# Choose the final checkpoint according to the new policy:
-	# - If aborted: use the current model (last saved session).
-	# - Else if decline-stop: use dip_pre_state (first before dip).
-	# - Else if plateau-stop: use plateau_last_state (last plateau iteration).
-	# - Else: use current model (full-budget or no early stop).
-	final_state = None
-	final_steps = None
-	final_score = None
-	checkpoint_reason = "current"
+	train_ps = mgp.crossval.training_params(
+		max_steps=int(max_steps),
+		n_mc=int(cfg.n_mc),
+		lrate=float(cfg.lrate),
+		callback=_stop_cb,
+		print_every=np.nan,
+	)
+	_ = mgp.crossval.train_model(mod, data, train_ps)
 
-	if bool(aborted):
-		# On abort use the current trained model after the last evaluated chunk.
-		final_state = {k: v.detach().cpu().clone() for (k, v) in mod.state_dict().items()}
-		final_steps = int(total_steps)
-		final_score = float(prev_score) if np.isfinite(prev_score) else float(best_score)
-		checkpoint_reason = "abort_last"
-	elif int(decline_streak) >= int(cfg.decline_patience) and dip_pre_state is not None:
-		final_state = dip_pre_state
-		final_steps = dip_pre_steps
-		final_score = float(dip_pre_score)
-		checkpoint_reason = "dip_pre"
-	elif float(best_score) >= float(cfg.plateau_min_score) and int(no_improve) >= int(cfg.patience_evals) and plateau_last_state is not None:
-		final_state = plateau_last_state
-		final_steps = plateau_last_steps
-		final_score = float(plateau_last_score)
-		checkpoint_reason = "plateau_last"
-	else:
-		# Default final model (full-budget or no early-stop)
-		final_state = {k: v.detach().cpu().clone() for (k, v) in mod.state_dict().items()}
-		final_steps = int(total_steps)
-		final_score = float(prev_score) if np.isfinite(prev_score) else float(best_score)
-		checkpoint_reason = "current"
+	# If nothing explicitly exported (e.g. no plateau/dip stop), export the last eval state.
+	if export_state is None:
+		if last_eval_state is not None and last_eval_steps is not None:
+			export_state = dict(last_eval_state)
+			export_steps = int(last_eval_steps)
+			export_score = float(last_eval_score) if last_eval_score is not None else None
+			export_reason = "max_steps_last" if int(last_eval_steps) >= int(max_steps) else "last_eval"
+		else:
+			export_state = _state_dict_cpu()
+			export_steps = int(max_steps)
+			export_score = None
+			export_reason = "fallback_current"
+		# export_state set; will be saved once after training
 
-	# Ensure we have something to restore.
-	if final_state is None:
-		final_state = {k: v.detach().cpu().clone() for (k, v) in mod.state_dict().items()}
-		final_steps = int(total_steps)
-		final_score = float(prev_score) if np.isfinite(prev_score) else float(best_score)
-
-	mod.load_state_dict(final_state)
-
+	# Restore exported checkpoint and extract latents.
+	if export_state is None or export_steps is None:
+		raise RuntimeError("Internal error: export_state/export_steps not set")
+	_save_export_ckpt(
+		ckpt_export_path,
+		reason=str(export_reason),
+		steps=int(export_steps),
+		score=export_score,
+		state=export_state,
+	)
+	mod.load_state_dict(export_state)
 	lat_mu_best = mod.lat_dist.lat_mu.detach().cpu().numpy().astype(float)
 	dim_scales = mod.obs.dim_scale.detach().cpu().numpy().flatten().astype(float)
 	order_best = np.argsort(-dim_scales)
@@ -709,19 +689,15 @@ def fit_bgpfa_guided(
 		"ard": bool(cfg.ard),
 		"learn_sigma": bool(cfg.learn_sigma),
 		"sigma_scale": float(cfg.sigma_scale),
-		"steps_total": int(total_steps),
-		"steps_best": int(best_steps),
-		"guided_best_score": float(best_score),
-		"guided_final_steps": int(final_steps),
-		"guided_final_score": float(final_score),
-		"guided_checkpoint_reason": str(checkpoint_reason),
+		"steps_total": int(last_eval_steps) if last_eval_steps is not None else int(max_steps),
 		"guided_steps_per_eval": int(steps_per_eval),
 		"guided_plateau_rel": float(cfg.plateau_rel),
 		"guided_plateau_min_score": float(cfg.plateau_min_score),
+		"guided_export_reason": str(export_reason) if export_reason is not None else None,
+		"guided_export_steps": int(export_steps) if export_steps is not None else None,
+		"guided_export_score": float(export_score) if export_score is not None else None,
+		"checkpoint_export_path": str(ckpt_export_path) if ckpt_export_path is not None else None,
 		"dim_scales": dim_scales.astype(float),
-		"rng_seed": 0,
-		"aborted": bool(aborted),
-		"abort_reason": str(abort_reason) if abort_reason is not None else None,
 	}
 
 	# Save history into model_info for export.
@@ -816,8 +792,8 @@ def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRun
 	_plot_training_progress(
 		hist=_history_from_model_info(fit.model_info),
 		out_path=plot_dir / f"{out_stem}_training_progress.png",
-		final_steps=float(fit.model_info.get("guided_final_steps", np.nan)),
-		checkpoint_reason=str(fit.model_info.get("guided_checkpoint_reason", "unknown")),
+		export_steps=(int(fit.model_info.get("guided_export_steps")) if fit.model_info and fit.model_info.get("guided_export_steps") is not None else None),
+		export_reason=(str(fit.model_info.get("guided_export_reason")) if fit.model_info and fit.model_info.get("guided_export_reason") is not None else None),
 	)
 	_plot_window_decoder_curve(
 		dec=dec,
@@ -836,38 +812,62 @@ def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRun
 # ============================================================
 
 
-def _build_config_from_top_level() -> GuidedRunConfig:
-	if int(SUBJECTS) < 1:
-		raise ValueError("SUBJECTS must be >= 1")
-	if not CSV_PATHS:
-		raise ValueError("CSV_PATHS is empty; add at least one CSV path")
+def _parse_optional_float(s: str) -> float | None:
+	s2 = str(s).strip().lower()
+	if s2 in {"none", "null"}:
+		return None
+	return float(s)
 
-	# Build subject list from paths.
-	subjects_all: list[SubjectSpec] = []
-	for p in [Path(p) for p in CSV_PATHS]:
-		if not p.exists():
-			raise FileNotFoundError(f"CSV not found: {p}")
-		subjects_all.append(SubjectSpec(csv_path=p, rat_id=None))
 
-	# Only use first N selected subjects.
-	subjects = subjects_all[: int(SUBJECTS)]
+def _resolve_input_path(p: str | Path) -> Path:
+	"""Resolve paths portably.
+
+	- Absolute paths are used as-is.
+	- Relative paths are first interpreted relative to the current working directory.
+	- If that doesn't exist, they are interpreted relative to this script's directory.
+	"""
+	pp = Path(p)
+	if pp.is_absolute():
+		return pp
+	if pp.exists():
+		return pp.resolve()
+	base_dir = Path(__file__).resolve().parent
+	return (base_dir / pp).resolve()
+
+
+def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
+	parser = argparse.ArgumentParser(description="Decoder-guided bGPFA")
+	parser.add_argument("csv", nargs="*", help="Headerless neural CSV path(s)")
+	parser.add_argument("--mode", default=str(DEFAULT_MODE), choices=["decode_press", "decode_condition", "decode_cue"])
+	parser.add_argument("--rat-id", type=int, default=(int(DEFAULT_RAT_ID) if DEFAULT_RAT_ID is not None else None))
+	parser.add_argument("--tmin", type=_parse_optional_float, default=DEFAULT_TMIN_SEC)
+	parser.add_argument("--tmax", type=_parse_optional_float, default=DEFAULT_TMAX_SEC)
+	args = parser.parse_args(argv)
+
+	csv_args = list(args.csv) if args.csv else list(DEFAULT_CSV_PATHS)
+	if not csv_args:
+		raise ValueError("No CSV paths provided")
+
+	subjects: list[SubjectSpec] = []
+	for p in csv_args:
+		pp = _resolve_input_path(p)
+		if not pp.exists():
+			raise FileNotFoundError(f"CSV not found: {pp}")
+		subjects.append(SubjectSpec(csv_path=pp, rat_id=(int(args.rat_id) if args.rat_id is not None else None)))
 
 	selection = TrialSelection(
 		trial_min=int(TRIAL_MIN),
 		trial_max=int(TRIAL_MAX),
 		ds_trial_type=str(DS_TRIAL_TYPE).lower(),
-		tmin_sec=TMIN_SEC,
-		tmax_sec=TMAX_SEC,
+		tmin_sec=args.tmin,
+		tmax_sec=args.tmax,
 	)
 
-	bgpfa_cfg = BgpfaConfig()
-	dec_cfg = DecoderConfig()
-
 	return GuidedRunConfig(
-		mode=str(MODE).lower(),
+		mode=str(args.mode).lower(),
 		selection=selection,
-		bgpfa=bgpfa_cfg,
-		decoder=dec_cfg,
+		bgpfa=BgpfaConfig(),
+		decoder=DecoderConfig(),
 		subjects=subjects,
 	)
 
@@ -887,9 +887,9 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 	if not logs_path.exists():
 		with open(logs_path, "w", encoding="utf-8") as f:
 			f.write("guidedBgpfa logs (append-only)\n")
-			f.write("run\teval\tsteps\tscore\tbest\twin\tlen_bins\tdims\n")
+			f.write("run\teval\tsteps\tscore\tplateau\tdecline\twin\tlen_bins\tdims\n")
 	for subj in cfg.subjects:
-		rat_id_msg = subj.rat_id if subj.rat_id is not None else RAT_ID
+		rat_id_msg = subj.rat_id
 		print(f"guidedBgpfa | mode={cfg.mode} | csv={subj.csv_path} | rat_id={rat_id_msg}")
 		print(
 			f"trial range: {cfg.selection.trial_min}-{cfg.selection.trial_max} | "
@@ -915,15 +915,32 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 		rat_part = f"_rat{int(rat_id)}" if rat_id is not None else ""
 		trial_part = f"_trials{int(cfg.selection.trial_min)}-{int(cfg.selection.trial_max)}_{cfg.selection.ds_trial_type}"
 		out_stem = f"{stem}{rat_part}{trial_part}_guided_bgpfa"
-		# Append a run-start marker to consolidated log (optional but helpful).
+		n_press = int(np.sum(np.asarray(press_mask, dtype=bool)))
+		n_trials = int(np.asarray(press_mask).size)
+		n_cells = int(Y_trials.shape[1])
+		T = int(Y_trials.shape[2])
+		print(f"tensor: n_trials={n_trials} n_cells={n_cells} T={T} press={n_press} nopress={int(n_trials - n_press)}")
+		# Append a run-start marker + summary to consolidated log.
 		with open(logs_path, "a", encoding="utf-8") as f:
+			f.write(f"# RUN\t{out_stem}\n")
+			f.write(f"# csv={subj.csv_path}\n")
+			f.write(f"# rat_id={int(rat_id)}\n")
+			f.write(f"# trials=[{int(cfg.selection.trial_min)},{int(cfg.selection.trial_max)}] ds={cfg.selection.ds_trial_type}\n")
+			f.write(f"# time_window_sec={cfg.selection.tmin_sec}..{cfg.selection.tmax_sec} | bins={T} | t0={float(t_sec[0]):.3f} t1={float(t_sec[-1]):.3f}\n")
+			f.write(f"# tensor: n_trials={n_trials} n_cells={n_cells} press={n_press} nopress={int(n_trials - n_press)}\n")
 			f.write(
-				f"# RUN\t{out_stem}\tcsv={subj.csv_path}\trat_id={int(rat_id)}\t"
-				+ f"trials=[{int(cfg.selection.trial_min)},{int(cfg.selection.trial_max)}]\t"
-				+ f"ds={cfg.selection.ds_trial_type}\tt={cfg.selection.tmin_sec}..{cfg.selection.tmax_sec}\n"
+				"# bgpfa: "
+				+ f"d_fit={cfg.bgpfa.d_fit} ell0_bins={cfg.bgpfa.ell0_bins} rho={cfg.bgpfa.rho} "
+				+ f"max_steps={cfg.bgpfa.max_steps} steps_per_eval={cfg.bgpfa.steps_per_eval} "
+				+ f"plateau_rel={cfg.bgpfa.plateau_rel} plateau_min_score={cfg.bgpfa.plateau_min_score} "
+				+ f"patience_evals={cfg.bgpfa.patience_evals} decline_patience={cfg.bgpfa.decline_patience}\n"
 			)
-
-		abort_flag_path = Path(ABORT_FLAG_PATH) if str(ABORT_FLAG_PATH).strip() else None
+			f.write(
+				"# decoder: "
+				+ f"minL={cfg.decoder.min_window_bins} maxL={cfg.decoder.max_window_bins} "
+				+ f"start_step={cfg.decoder.start_step_bins} len_step={cfg.decoder.len_step_bins} "
+				+ f"n_splits={cfg.decoder.n_splits} n_shuffles={cfg.decoder.n_shuffles} reg={cfg.decoder.reg}\n"
+			)
 
 		# 2) Fit bGPFA
 		fit = fit_bgpfa_guided(
@@ -939,9 +956,8 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 			dec_cfg=cfg.decoder,
 			log_path=logs_path,
 			log_prefix=str(out_stem),
-			abort_flag_path=abort_flag_path,
-			enable_key_abort=bool(ENABLE_KEY_ABORT),
-			abort_key=str(ABORT_KEY),
+			checkpoint_dir=out_dir,
+			checkpoint_stem=str(out_stem),
 		)
 
 		# 3) Decode
@@ -952,7 +968,7 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 
 
 def main() -> None:
-	cfg = _build_config_from_top_level()
+	cfg = _build_config_from_cli()
 	run_guided_bgpfa(cfg)
 
 
@@ -1223,7 +1239,15 @@ def _decode_press_window_search_variable(
 	return win_t0, win_t1, win_tc, win_len, A_win, A_shuf, deltaA
 
 
-def _decode_press_from_latents(*, lat_mu: np.ndarray, t_sec: np.ndarray, y: np.ndarray, dims: tuple[int, int, int], cfg: DecoderConfig) -> DecoderResult:
+def _decode_press_from_latents(
+	*,
+	lat_mu: np.ndarray,
+	t_sec: np.ndarray,
+	y: np.ndarray,
+	dims: tuple[int, int, int],
+	cfg: DecoderConfig,
+	compute_fixed_plane: bool = True,
+) -> DecoderResult:
 	win_t0, win_t1, win_tc, win_len, A_win, A_shuf, deltaA = _decode_press_window_search_variable(
 		lat_mu,
 		y=y,
@@ -1260,40 +1284,44 @@ def _decode_press_from_latents(*, lat_mu: np.ndarray, t_sec: np.ndarray, y: np.n
 	chosen_t1 = float(win_t1[best])
 	chosen_len = int(win_len[best])
 
-	# Fit visualization-friendly plane on chosen window with equal priors.
 	t = np.asarray(t_sec, dtype=float).ravel()
 	T = int(t.size)
-	# Re-enumerate windows to recover indices (same ordering).
-	minL = int(max(1, int(cfg.min_window_bins)))
-	maxL = int(max(minL, int(cfg.max_window_bins)))
-	maxL = int(min(maxL, T))
-	windows = []
-	for L in range(int(minL), int(maxL) + 1, int(max(1, int(cfg.len_step_bins)))):
-		for t0 in range(0, int(T) - int(L) + 1, int(max(1, int(cfg.start_step_bins)))):
-			windows.append((int(t0), int(t0 + L)))
-	best_t0, best_t1 = windows[int(best)] if windows else (0, int(T))
-	d = np.array([int(dims[0]), int(dims[1]), int(dims[2])], dtype=int)
-	Xw_best = np.mean(np.asarray(lat_mu[:, best_t0:best_t1, d], dtype=float), axis=1)
-	w, b = _fit_lda_binary(Xw_best, y, reg=float(cfg.reg), prior="equal")
+	A_fixed = np.zeros((0,), dtype=float)
+	A_shuf_fixed = np.zeros((0,), dtype=float)
+	deltaA_fixed = np.zeros((0,), dtype=float)
+	if bool(compute_fixed_plane):
+		# Fit visualization-friendly plane on chosen window with equal priors.
+		# Re-enumerate windows to recover indices (same ordering).
+		minL = int(max(1, int(cfg.min_window_bins)))
+		maxL = int(max(minL, int(cfg.max_window_bins)))
+		maxL = int(min(maxL, T))
+		windows = []
+		for L in range(int(minL), int(maxL) + 1, int(max(1, int(cfg.len_step_bins)))):
+			for t0 in range(0, int(T) - int(L) + 1, int(max(1, int(cfg.start_step_bins)))):
+				windows.append((int(t0), int(t0 + L)))
+		best_t0, best_t1 = windows[int(best)] if windows else (0, int(T))
+		d = np.array([int(dims[0]), int(dims[1]), int(dims[2])], dtype=int)
+		Xw_best = np.mean(np.asarray(lat_mu[:, best_t0:best_t1, d], dtype=float), axis=1)
+		w, b = _fit_lda_binary(Xw_best, y, reg=float(cfg.reg), prior="equal")
 
-	# Score fixed plane across all time bins.
-	A_fixed = np.zeros((T,), dtype=float)
-	A_shuf_fixed = np.zeros((T,), dtype=float)
-	rng = np.random.default_rng(int(cfg.seed))
-	for ti in range(T):
-		Xt = np.asarray(lat_mu[:, ti, d], dtype=float)
-		pred = _predict_linear(Xt, w, b)
-		A_fixed[ti] = float(np.mean(pred == y))
-		acc_sh = []
-		for _ in range(int(max(1, cfg.n_shuffles))):
-			y_sh = rng.permutation(y)
-			# Keep the plane fixed; shuffle labels to estimate chance baseline.
-			acc_sh.append(float(np.mean(pred == y_sh)))
-		A_shuf_fixed[ti] = float(np.mean(acc_sh))
-	deltaA_fixed = A_fixed - A_shuf_fixed
+		# Score fixed plane across all time bins.
+		A_fixed = np.zeros((T,), dtype=float)
+		A_shuf_fixed = np.zeros((T,), dtype=float)
+		rng = np.random.default_rng(int(cfg.seed))
+		for ti in range(T):
+			Xt = np.asarray(lat_mu[:, ti, d], dtype=float)
+			pred = _predict_linear(Xt, w, b)
+			A_fixed[ti] = float(np.mean(pred == y))
+			acc_sh = []
+			for _ in range(int(max(1, cfg.n_shuffles))):
+				y_sh = rng.permutation(y)
+				# Keep the plane fixed; shuffle labels to estimate chance baseline.
+				acc_sh.append(float(np.mean(pred == y_sh)))
+			A_shuf_fixed[ti] = float(np.mean(acc_sh))
+		deltaA_fixed = A_fixed - A_shuf_fixed
 
-	# Convenience scalar (default: peak).
-	dec_score = float(np.nanmax(deltaA))
+	# Guidance scalar: chosen window deltaA (the window itself is chosen by max(deltaA)).
+	dec_score = float(deltaA[best])
 
 	return DecoderResult(
 		win_t0=np.asarray(win_t0, dtype=float),
@@ -1309,25 +1337,6 @@ def _decode_press_from_latents(*, lat_mu: np.ndarray, t_sec: np.ndarray, y: np.n
 		deltaA_fixed=np.asarray(deltaA_fixed, dtype=float),
 		dec_score=float(dec_score),
 	)
-
-
-def _compute_guidance_score(*, dec_tmp: DecoderResult, bgpfa_cfg: BgpfaConfig, dec_cfg: DecoderConfig) -> float:
-	"""Compute the scalar guidance score used for early stopping."""
-	mode = str(bgpfa_cfg.score_mode).strip().lower()
-	if mode == "mean_task":
-		if dec_cfg.task_tmin_sec is None or dec_cfg.task_tmax_sec is None:
-			# No task window provided; fall back to mean across all windows.
-			return float(np.nanmean(dec_tmp.deltaA_win))
-		mask = (np.asarray(dec_tmp.win_tc, dtype=float) >= float(dec_cfg.task_tmin_sec)) & (
-			np.asarray(dec_tmp.win_tc, dtype=float) <= float(dec_cfg.task_tmax_sec)
-		)
-		if bool(np.any(mask)):
-			return float(np.nanmean(np.asarray(dec_tmp.deltaA_win, dtype=float)[mask]))
-		return float(np.nanmean(dec_tmp.deltaA_win))
-	# default: peak
-	return float(np.nanmax(dec_tmp.deltaA_win))
-
-
 def _history_from_model_info(model_info: dict[str, object] | None) -> GuidedHistory:
 	if not model_info:
 		return GuidedHistory(
@@ -1350,25 +1359,26 @@ def _history_from_model_info(model_info: dict[str, object] | None) -> GuidedHist
 	)
 
 
-def _plot_training_progress(*, hist: GuidedHistory, out_path: Path, final_steps: float | None = None, checkpoint_reason: str | None = None) -> None:
+def _plot_training_progress(*, hist: GuidedHistory, out_path: Path, export_steps: int | None, export_reason: str | None) -> None:
 	out_path = Path(out_path)
 	out_path.parent.mkdir(parents=True, exist_ok=True)
 	fig, ax = plt.subplots(figsize=(7.2, 4.4), constrained_layout=True)
 	if int(hist.dataset_passes.size) > 0:
 		ax.plot(hist.dataset_passes, hist.dec_score, "-o", ms=4, lw=1.5, c="k")
-		if final_steps is not None and not np.isnan(float(final_steps)):
-			idx = int(np.nanargmin(np.abs(hist.dataset_passes - float(final_steps))))
-			ax.scatter([hist.dataset_passes[idx]], [hist.dec_score[idx]], s=100, c="tab:red", marker="*", zorder=5)
-			if checkpoint_reason:
-				ax.text(
-					0.02,
-					0.95,
-					f"checkpoint={checkpoint_reason}",
-					transform=ax.transAxes,
-					fontsize=8,
-					verticalalignment="top",
-				)
-		ax.set_title("Decoder-guided training progress")
+		title = "Decoder-guided training progress"
+		if export_steps is not None and int(hist.steps.size) > 0:
+			xs = np.asarray(hist.steps, dtype=float)
+			x0 = float(export_steps)
+			if np.any(np.asarray(hist.steps, dtype=int) == int(export_steps)):
+				idx = int(np.flatnonzero(np.asarray(hist.steps, dtype=int) == int(export_steps))[-1])
+			else:
+				idx = int(np.nanargmin(np.abs(xs - x0)))
+			y0 = float(np.asarray(hist.dec_score, dtype=float)[idx])
+			ax.scatter([x0], [y0], s=80, c="b", marker="s", zorder=6)
+			ax.axvline(x0, c="b", lw=1.2, alpha=0.6)
+			if export_reason:
+				title = f"{title} (export: {export_reason})"
+		ax.set_title(title)
 		ax.set_xlabel("dataset_passes (full-batch steps)")
 		ax.set_ylabel("decoder score (deltaA)")
 	else:

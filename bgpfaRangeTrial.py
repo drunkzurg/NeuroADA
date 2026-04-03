@@ -48,7 +48,7 @@ TIME_START_SEC = -1.0  # time of bin_1 relative to cue onset
 MODE: Literal["single_trial", "trial_range"] = "trial_range"
 
 # Selection
-RAT_ID = 5
+RAT_ID = 1
 TRIAL_NUM = 85  # used if MODE == "single_trial"
 TRIAL_MIN = 50  # used if MODE == "trial_range"
 TRIAL_MAX = 150
