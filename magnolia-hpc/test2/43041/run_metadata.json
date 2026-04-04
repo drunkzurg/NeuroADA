@@ -1,0 +1,76 @@
+{
+  "argv": [
+    "magnolia-hpc/guidedBgpfa-hpc.py",
+    "--run-id",
+    "43041",
+    "--runs-dir",
+    "~/Research/NeuroADA/magnolia-hpc/test2",
+    "--mode",
+    "decode_press"
+  ],
+  "config": {
+    "bgpfa": {
+      "ard": true,
+      "d_fit": 5,
+      "decline_patience": 15,
+      "ell0_bins": 4.0,
+      "learn_sigma": false,
+      "lrate": 0.03,
+      "max_steps": 15000,
+      "n_mc": 50,
+      "patience_evals": 20,
+      "plateau_min_score": 0.05,
+      "plateau_rel": 0.01,
+      "rho": 2.0,
+      "sigma_agg": "rms",
+      "sigma_scale": 1.0,
+      "sigma_within_behavior": true,
+      "steps_per_eval": 40
+    },
+    "decoder": {
+      "dims_manual": [
+        0,
+        1,
+        2
+      ],
+      "dims_mode": "ard_top3",
+      "len_step_bins": 1,
+      "max_window_bins": 10,
+      "min_window_bins": 3,
+      "n_shuffles": 50,
+      "n_splits": 5,
+      "reg": 1e-06,
+      "seed": 0,
+      "start_step_bins": 1
+    },
+    "mode": "decode_press",
+    "run_id": "43041",
+    "runs_dir": "~/Research/NeuroADA/magnolia-hpc/test2",
+    "selection": {
+      "ds_trial_type": "plus",
+      "tmax_sec": 3.5,
+      "tmin_sec": 0.5,
+      "trial_max": 150,
+      "trial_min": 50
+    },
+    "subjects": [
+      {
+        "csv_path": "/ddnlus/bpaudel2/Research/NeuroADA/magnolia-hpc/PFC_con_6.csv",
+        "rat_id": 1
+      }
+    ]
+  },
+  "env": {
+    "CUDA_VISIBLE_DEVICES": "0",
+    "OMP_NUM_THREADS": "4",
+    "SLURM_CPUS_PER_TASK": "16",
+    "SLURM_JOB_ID": "43041",
+    "SLURM_JOB_NAME": "bash",
+    "SLURM_NODELIST": "node047",
+    "SLURM_NTASKS": "1"
+  },
+  "hostname": "node047",
+  "python": "3.12.12 (main, Jan  9 2026, 23:21:04) [GCC 14.2.0]",
+  "run_id": "43041",
+  "timestamp_unix": 1775334672.8979223
+}
