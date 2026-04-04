@@ -274,6 +274,7 @@ python -m venv --system-site-packages magnolia-hpc/.venv
 source magnolia-hpc/.venv/bin/activate
 
 pip install -r magnolia-hpc/requirements.txt
+# maybe --no-cache-dir or pip cache purge to avoid bloating
 
 python - <<'PY'
 import torch
@@ -286,3 +287,8 @@ cd mgplvm-pytorch
 pip install .
 
 or pip install git+https://github.com/tachukao/mgplvm-pytorch.git then pip uninstall mgplvm-pytorch
+
+
+du -sh ./magnolia-hpc/
+
+

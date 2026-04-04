@@ -2,6 +2,8 @@ legacy/
 
 /.venv/
 
+csv_out/
+
 GuidedModeling/guidedgpfa/
 # Magnolia HPC artifacts
 **/.venv/
