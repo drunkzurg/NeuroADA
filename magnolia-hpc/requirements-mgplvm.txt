@@ -1,0 +1,6 @@
+# Optional: mgplvm from the upstream git repository
+#
+# Use this if `pip install mgplvm-pytorch` is unavailable on the cluster.
+# Requires `git` to be available.
+
+git+https://github.com/tachukao/mgplvm-pytorch

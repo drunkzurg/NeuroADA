@@ -2,6 +2,11 @@ legacy/
 
 /.venv/
 
+# Magnolia HPC artifacts
+/magnolia-hpc/.venv*/
+/magnolia-hpc/logs/
+/magnolia-hpc/runs/
+
 *.tmp
 ~$*.docx
 

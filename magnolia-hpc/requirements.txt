@@ -1,0 +1,13 @@
+# Minimal Python deps for magnolia-hpc/guidedBgpfa-hpc.py
+#
+# Notes:
+# - Prefer a cluster-provided PyTorch (module) if available.
+# - If you create your venv with --system-site-packages, you typically do NOT
+#   want to pip-install torch here (CUDA wheels must match cluster CUDA).
+
+numpy
+pandas
+matplotlib
+
+# mgplvm is often installed from source on HPC systems.
+# See magnolia-hpc/README.md for the recommended install commands.

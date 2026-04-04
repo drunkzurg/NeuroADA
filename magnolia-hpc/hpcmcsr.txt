@@ -1,0 +1,285 @@
+```text
+MAGNOLIA / MCSR — COMPREHENSIVE, INFORMATION‑DENSE REFERENCE (single block)
+PURPOSE: authoritative, minimal, fact‑only instructions for converting a local PyTorch workflow to run on MAGNOLIA GPU nodes and MCSR systems.  Use as input to an LLM agent that has no web access.
+
+ASSUMPTIONS
+- You have SSH access to MAGNOLIA and a project/home filesystem.
+- MAGNOLIA GPU partition name: gpuq (Slurm-managed). Do NOT use PBS to request gpuq.
+- Cluster uses module system; do not overwrite system CUDA/drivers.
+- Typical GPUs: NVIDIA L40S on MAGNOLIA nodes; CUDA toolkit available (example: cuda12.8/toolkit/12.8.1).
+- Use Slurm (`srun`, `sbatch`, `squeue`, `scontrol`) for MAGNOLIA GPU work; PBS (`qsub`, `qstat`) is used on other MCSR systems.
+
+WORKFLOW (atomic)
+1. Local development: unit tests, small dataset, commit to git.
+2. Push to remote repo.
+3. On MAGNOLIA: git pull into project dir on project/scratch/home (not /tmp on login).
+4. Use interactive GPU session for env validation and smoke tests; use batch jobs for production training.
+
+MODULES & ENVIRONMENT (commands)
+- Inspect available modules: `module avail`
+- Show module details: `module show <module>`
+- Load recommended stack (example):
+  ```
+  module purge
+  module load cuda12.8/toolkit/12.8.1
+  module load python312
+  module list
+  ```
+- If a cluster `pytorch` module exists prefer `module load pytorch/<ver>`.
+
+INTERACTIVE GPU SESSION (purpose + exact command)
+- Purpose: debug, validate env, run short smoke tests, inspect GPUs, tune I/O.
+- Example command (copy/paste):
+  ```
+  srun -p gpuq --gpus=1 -c16 --mem=250G --time=01:00:00 --pty /bin/bash
+  ```
+- Post-allocation checks (run immediately):
+  ```
+  hostname
+  echo $SLURM_JOB_ID
+  env | grep SLURM
+  module purge
+  module load cuda12.8/toolkit/12.8.1
+  module load python312
+  nvidia-smi
+  python - <<'PY'
+  import sys, torch
+  print("python:", sys.version.split()[0])
+  print("torch:", getattr(torch,'__version__',None))
+  print("cuda available:", torch.cuda.is_available(), "count:", torch.cuda.device_count())
+  PY
+  ```
+
+SURVIVING DISCONNECTS
+- Start tmux on login node, then run srun inside tmux:
+  ```
+  tmux new -s mag
+  srun -p gpuq --gpus=1 -c16 --mem=250G --time=01:00:00 --pty /bin/bash
+  # detach: Ctrl-b d ; reattach: tmux attach -t mag
+  ```
+- Alternative: submit an sbatch that starts tmux on a compute node (advanced).
+
+JOB TYPES & WHEN
+- Interactive Slurm (`srun`/`salloc`): short tests, debugging, env validation on compute node.
+- Batch Slurm (`sbatch`): production training, multi-GPU, multi-node.
+- PBS (`qsub`): other MCSR systems; use PBS only where docs instruct.
+
+SLURM SBATCH TEMPLATE (single-node multi-GPU; adapt GPUs)
+```
+#!/bin/bash
+#SBATCH --job-name=pt_train
+#SBATCH --partition=gpuq
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=4
+#SBATCH --gres=gpu:4
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=250G
+#SBATCH --time=48:00:00
+#SBATCH --output=logs/%x.%j.out
+#SBATCH --error=logs/%x.%j.err
+#SBATCH --mail-user=you@university.edu
+#SBATCH --mail-type=BEGIN,END,FAIL
+
+module purge
+module load cuda12.8/toolkit/12.8.1
+module load python312
+
+cd $HOME/projects/myrepo
+git pull origin main
+
+# activate user env if created
+# source $HOME/conda/envs/pt/bin/activate
+
+export NCCL_DEBUG=INFO
+export OMP_NUM_THREADS=4
+
+# single-node multi-GPU launch (nproc_per_node = GPUs requested)
+torchrun --nproc_per_node=4 train.py --config configs/train.yaml
+```
+- Submit: `sbatch train.sbatch`
+- Monitor: `squeue -u $USER`, `squeue -j <JOBID>`, `scontrol show job <JOBID>`
+- Cancel: `scancel <JOBID>`
+- Output files: use `--output`/`--error` with `%x` (jobname) and `%j` (jobid).
+
+EMAIL NOTIFICATIONS (Slurm equivalents)
+- Slurm header:
+  ```
+  #SBATCH --mail-user=you@university.edu
+  #SBATCH --mail-type=BEGIN,END,FAIL
+  ```
+
+DDP CODE SKELETON (required code changes; insert into training script)
+- Replace single-process GPU code with this pattern; LLM must transform user's script accordingly:
+```
+import os
+import torch
+import torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader
+from torch.utils.data.distributed import DistributedSampler
+
+def init_distributed():
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    rank = int(os.environ.get("RANK", "0"))
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    torch.cuda.set_device(local_rank)
+    dist.init_process_group(backend="nccl", init_method="env://")
+    return local_rank, rank, world_size
+
+def build_dataloader(dataset, batch_size):
+    sampler = DistributedSampler(dataset)
+    loader = DataLoader(dataset, batch_size=batch_size, sampler=sampler, num_workers=4, pin_memory=True)
+    return loader, sampler
+
+def save_checkpoint(state, path, rank):
+    if rank == 0:
+        tmp = path + ".tmp"
+        torch.save(state, tmp)
+        os.replace(tmp, path)
+
+def main():
+    local_rank, rank, world_size = init_distributed()
+    model = MyModel().cuda()
+    model = DDP(model, device_ids=[local_rank], output_device=local_rank)
+    train_loader, sampler = build_dataloader(train_dataset, batch_size=32)
+    for epoch in range(start_epoch, epochs):
+        sampler.set_epoch(epoch)
+        for batch in train_loader:
+            # forward/backward/optimizer step
+            pass
+        save_checkpoint({'epoch': epoch, 'model': model.module.state_dict()}, f"ckpt_epoch{epoch}.pt", rank)
+if __name__ == "__main__":
+    main()
+```
+RULES: use `DistributedSampler.set_epoch(epoch)`; save only on rank 0; load with `map_location=f"cuda:{local_rank}"` when resuming; suppress non-master prints (`if rank==0:`).
+
+LAUNCHERS (exact)
+- Single-GPU (interactive): `python train.py`
+- Single-node multi-GPU: `torchrun --nproc_per_node=<GPUs> train.py`
+- Multi-node: `torchrun --nproc_per_node=<gpus_per_node> --nnodes=<N> --rdzv_backend=c10d --rdzv_endpoint=<host:port> train.py`
+- Alternative: `python -m torch.distributed.run --nproc_per_node=<GPUs> train.py`
+
+NCCL / PERFORMANCE ENV VARS (recommended)
+```
+export NCCL_DEBUG=INFO
+export NCCL_IB_DISABLE=0
+export NCCL_SOCKET_IFNAME=^lo,docker,virbr0   # adjust to cluster's high-speed interface
+export OMP_NUM_THREADS=4
+```
+- For multi-node, consider `ucx`/`openmpi` modules and `NCCL_SOCKET_IFNAME` tuned to the cluster's RDMA/ethernet interface.
+
+CHECKPOINTING & I/O (concise)
+- Save optimizer, scaler, epoch, RNG states; include git commit hash and module list in metadata.
+- Use atomic rename to avoid partial files.
+- Write final checkpoints to project/scratch; use node-local SSD only for temporary cache/shuffle.
+- Avoid many small writes from all ranks; aggregate or write only from rank 0.
+
+LIBRARY INSTALLATION (safe options)
+- Do NOT overwrite system CUDA/drivers; prefer cluster modules or containers.
+- Preferred options:
+  1. Conda (recommended):
+     ```
+     module load cuda12.8/toolkit/12.8.1
+     module load python312
+     conda create -p $HOME/conda/envs/pt python=3.12 -y
+     conda activate $HOME/conda/envs/pt
+     pip install -r requirements.txt
+     ```
+     Ensure PyTorch wheel/conda package matches CUDA 12.8 or use cluster-provided PyTorch.
+  2. Virtualenv:
+     ```
+     python -m venv $HOME/venv_pt
+     source $HOME/venv_pt/bin/activate
+     pip install -r requirements.txt
+     ```
+  3. Container (Apptainer/Singularity) for reproducibility:
+     ```
+     srun -p gpuq --gpus=1 --pty apptainer exec --nv my_image.sif python train.py
+     ```
+- Never use `sudo`; install into user environment only.
+
+JOB QUEUE DIAGNOSIS (commands + common reasons)
+- Commands:
+  ```
+    squeue -j <JOBID>
+    squeue -u $USER
+    scontrol show job <JOBID> | egrep "JobState|Reason|EligibleTime|StartTime|NodeList"
+    squeue -o "%.18i %.9P %.20j %.8u %.2t %.10M %.6D %R"
+
+    # full job details (shows dependencies, reason, eligible/start times)
+    scontrol show job 37761
+
+    # list all your jobs with reasons
+    squeue -u $USER -o "%.18i %.9P %.20j %.8u %.2t %.10M %.6D %R"
+
+    # check node status if you need to know why resources are busy
+    sinfo
+  ```
+- Common pending reasons:
+  - `(Resources)` — waiting for GPUs/CPUs/memory; reduce resources or wait.
+  - `(Priority)` — other jobs have higher priority; wait or change QoS.
+  - `QOSMaxJobsPerUserLimit` — user limit reached; cancel other jobs or request admin change.
+  - `ReqNodeNotAvail` — requested nodes unavailable; contact admins.
+
+BEST PRACTICES & RULES
+- Never run heavy compute or heavy I/O on login/head nodes.
+- Save frequently; write checkpoints to persistent storage.
+- Record reproducibility metadata: git commit, `module list`, `pip freeze`.
+- Use small `--time` for tests to get faster scheduling/backfill.
+- For multi-node runs, ensure network interfaces and NCCL/UCX settings are correct.
+
+TROUBLESHOOTING (concise)
+- If GPUs not visible: ensure you are on compute node (`hostname`), loaded CUDA module, and not on login node.
+- If DDP hangs: set `NCCL_DEBUG=INFO`, check `NCCL_SOCKET_IFNAME`, verify `init_method` and rendezvous endpoint, check firewall/ports.
+- If module mismatch errors: prefer cluster `pytorch` module or use container.
+
+LLM AGENT TASK LIST (atomic)
+1. Validate partition name `gpuq` and exact module names via `module avail` on target system.
+2. Convert single-process training script to DDP skeleton above; ensure `LOCAL_RANK` usage and `DistributedSampler`.
+3. Create interactive test script and run via `srun` to validate modules, CUDA, and PyTorch.
+4. Create `train.sbatch` using template above; include `--mail-user`/`--mail-type`.
+5. Add checkpoint metadata: git commit hash, `module list`, `pip freeze`, and job id to logs.
+6. Run smoke tests (single-GPU, single-node multi-GPU) before scaling.
+
+QUICK COMMANDS CHEAT SHEET
+- Interactive GPU: `srun -p gpuq --gpus=1 -c16 --mem=250G --time=01:00:00 --pty /bin/bash`
+- Submit job: `sbatch train.sbatch`
+- Check queue: `squeue -u $USER`
+- Job details: `scontrol show job <JOBID>`
+- Cancel job: `scancel <JOBID>`
+- List modules: `module avail`
+- Show module: `module show <module>`
+- Load modules: `module load cuda12.8/toolkit/12.8.1; module load python312`
+
+ADMIN / POLICY NOTES (must follow)
+- Follow MCSR rules: run jobs via scheduler; do not attempt system installs; contact MCSR for software installs or node issues.
+- Use project/scratch for large data; home for small files.
+
+END OF BLOCK — use this entire block as the single authoritative, minimal, fact-only instruction set for automated edits, script generation, and job submission logic on MAGNOLIA and MCSR HPC systems.
+```
+
+
+---
+srun -p gpuq --gpus=1 -c16 --mem=250G --time=01:00:00 --pty /bin/bash
+
+module purge
+module load cuda12.8/toolkit/12.8.1
+module load python312
+# if available: module load pytorch/<ver>
+
+cd <repo-root>
+
+python -m venv --system-site-packages magnolia-hpc/.venv
+source magnolia-hpc/.venv/bin/activate
+
+pip install -r magnolia-hpc/requirements.txt
+
+python - <<'PY'
+import torch
+print("torch:", torch.__version__)
+print("cuda:", torch.cuda.is_available(), "count:", torch.cuda.device_count())
+PY
+
+git clone https://github.com/tachukao/mgplvm-pytorch
+cd mgplvm-pytorch
+pip install .
