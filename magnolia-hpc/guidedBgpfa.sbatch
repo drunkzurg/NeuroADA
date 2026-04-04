@@ -41,7 +41,7 @@ export NCCL_DEBUG=INFO
 
 python magnolia-hpc/guidedBgpfa-hpc.py \
   --run-id "$SLURM_JOB_ID" \
-  --runs-dir "$REPO_DIR/magnolia-hpc/runs" \
+  --runs-dir "$REPO_DIR/magnolia-hpc/runs-vis" \
   --mode decode_press
 
 if [ "${AUTO_GIT_PUSH:-0}" = "1" ]; then
