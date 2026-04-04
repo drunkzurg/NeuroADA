@@ -10,6 +10,10 @@ GuidedModeling/guidedgpfa/
 /magnolia-hpc/logs/
 /magnolia-hpc/runs/
 
+# Safety: if any pip artifacts end up in-repo
+**/pip-cache/
+**/.pip-cache/
+
 *.tmp
 ~$*.docx
 
