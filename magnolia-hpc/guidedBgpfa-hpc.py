@@ -84,8 +84,8 @@ class BgpfaConfig:
 	d_fit: int = 5
 	ell0_bins: float = 4.0
 	rho: float = 2.0
-	max_steps: int = 7000
-	n_mc: int = 20
+	max_steps: int = 15000
+	n_mc: int = 50
 	lrate: float = 3e-2
 	ard: bool = True
 	learn_sigma: bool = False

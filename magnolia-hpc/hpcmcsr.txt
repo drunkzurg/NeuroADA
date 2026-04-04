@@ -292,3 +292,22 @@ or pip install git+https://github.com/tachukao/mgplvm-pytorch.git then pip unins
 du -sh ./magnolia-hpc/
 
 
+ df -h for available space
+ !install in local!
+
+ python -m venv /local/bpaudel2-venv
+
+ df -h /local/bpaudel2-venv
+
+
+for pip:
+
+export TMPDIR=/local/tmp
+mkdir -p /local/tmp
+
+install venv in magnolia but let pup use local
+
+for cuda compatibility:
+pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu121
+
+git add . && git commit -m "HPCwoods $(date '%m-%d %H:%M:%S')" && git push
