@@ -305,7 +305,7 @@ for pip:
 export TMPDIR=/local/tmp
 mkdir -p /local/tmp
 
-install venv in magnolia but let pup use local
+install venv in magnolia but let pip use local
 
 for cuda compatibility:
 pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu121

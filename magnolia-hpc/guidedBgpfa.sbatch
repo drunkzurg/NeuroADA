@@ -4,7 +4,7 @@
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=16
+#SBATCH --cpus-per-task=4
 #SBATCH --mem=250G
 #SBATCH --time=1:00:00
 #SBATCH --output=magnolia-hpc/logs/%x.%j.out
@@ -36,12 +36,15 @@ source "$VENV/bin/activate"
 
 python -m pip install -r magnolia-hpc/requirements.txt
 
-export OMP_NUM_THREADS=4
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-4}"
+export MKL_NUM_THREADS="$OMP_NUM_THREADS"
+export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS"
+export NUMEXPR_NUM_THREADS="$OMP_NUM_THREADS"
 export NCCL_DEBUG=INFO
 
 python magnolia-hpc/guidedBgpfa-hpc.py \
   --run-id "$SLURM_JOB_ID" \
-  --runs-dir "$REPO_DIR/magnolia-hpc/runs-vis" \
+  --runs-dir "$REPO_DIR/magnolia-hpc/runs-seen" \
   --mode decode_press
 
 if [ "${AUTO_GIT_PUSH:-0}" = "1" ]; then
