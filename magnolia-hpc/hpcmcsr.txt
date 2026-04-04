@@ -269,6 +269,7 @@ module load python312
 
 cd <repo-root>
 
+# maybe dont use site-pkg because it blows up venv
 python -m venv --system-site-packages magnolia-hpc/.venv
 source magnolia-hpc/.venv/bin/activate
 
@@ -283,3 +284,5 @@ PY
 git clone https://github.com/tachukao/mgplvm-pytorch
 cd mgplvm-pytorch
 pip install .
+
+or pip install git+https://github.com/tachukao/mgplvm-pytorch.git then pip uninstall mgplvm-pytorch

@@ -9,6 +9,8 @@
 #SBATCH --time=24:00:00
 #SBATCH --output=magnolia-hpc/logs/%x.%j.out
 #SBATCH --error=magnolia-hpc/logs/%x.%j.err
+#SBATCH --mail-user=bpaudel2@go.olemiss.edu
+#SBATCH --mail-type=BEGIN,END,FAIL
 
 set -euo pipefail
 

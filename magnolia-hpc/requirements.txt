@@ -8,6 +8,7 @@
 numpy
 pandas
 matplotlib
-
+git+https://github.com/tachukao/mgplvm-pytorch.git
 # mgplvm is often installed from source on HPC systems.
 # See magnolia-hpc/README.md for the recommended install commands.
+#  pip install git+https://github.com/tachukao/mgplvm-pytorch.git

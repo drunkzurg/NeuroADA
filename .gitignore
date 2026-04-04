@@ -2,8 +2,9 @@ legacy/
 
 /.venv/
 
+GuidedModeling/guidedgpfa/
 # Magnolia HPC artifacts
-/magnolia-hpc/.venv*/
+**/.venv/
 /magnolia-hpc/logs/
 /magnolia-hpc/runs/
 
@@ -13,3 +14,4 @@ legacy/
 Harris et al 2025.pdf
 
 Neuronal Data.zip
+
