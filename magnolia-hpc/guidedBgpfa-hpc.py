@@ -1418,7 +1418,18 @@ def _decode_press_window_search_variable(
 	reg_grid: tuple[float, ...] | list[float] | np.ndarray,
 	seed: int,
 	n_jobs: int | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[
+	np.ndarray,
+	np.ndarray,
+	np.ndarray,
+	np.ndarray,
+	np.ndarray,
+	np.ndarray,
+	np.ndarray,
+	np.ndarray,
+	np.ndarray,
+	np.ndarray,
+]:
 	lat_mu = np.asarray(lat_mu, dtype=float)
 	y = np.asarray(y, dtype=int).ravel()
 	tt = np.asarray(t_sec, dtype=float).ravel()
@@ -1471,24 +1482,20 @@ def _decode_press_window_search_variable(
 		except Exception:
 			inner_folds_by_outer.append([])
 
-	# Precompute window-mean features for all windows via cumulative sums.
+	# Per-bin decoding (A(t), A_shuf(t)) with matched CV + shuffle.
 	d = np.array([int(dims[0]), int(dims[1]), int(dims[2])], dtype=int)
 	lat_d = np.asarray(lat_mu[:, :, d], dtype=float)  # (n_trials,T,3)
-	cs = np.cumsum(lat_d, axis=1, dtype=float)
-	cs = np.concatenate([np.zeros((int(n_trials), 1, 3), dtype=float), cs], axis=1)  # (n_trials,T+1,3)
-	diff = cs[:, t1s, :] - cs[:, t0s, :]
-	Xw_all = diff / np.maximum(Ls[None, :, None].astype(float), 1.0)
 
-	A_win = np.zeros((W,), dtype=float)
-	A_shuf = np.zeros((W,), dtype=float)
+	A_t = np.zeros((T,), dtype=float)
+	A_shuf_t = np.zeros((T,), dtype=float)
 
-	def _score_one(i: int) -> tuple[int, float, float]:
-		Xw = np.asarray(Xw_all[:, int(i), :], dtype=float)
+	def _score_bin(ti: int) -> tuple[int, float, float]:
+		X = np.asarray(lat_d[:, int(ti), :], dtype=float)  # (n_trials,3)
 		# Nested CV: choose reg on each outer fold via inner CV on training split.
 		outer_regs: list[float] = []
 		acc_outer: list[float] = []
 		for k_fold, (tr, te) in enumerate(folds):
-			Xtr = np.asarray(Xw[tr], dtype=float)
+			Xtr = np.asarray(X[tr], dtype=float)
 			ytr = np.asarray(y[tr], dtype=int)
 			best_reg = float(reg_grid_arr[0])
 			best_score = -1.0
@@ -1505,52 +1512,63 @@ def _decode_press_window_search_variable(
 						best_score = float(sc)
 						best_reg = float(rg)
 			outer_regs.append(float(best_reg))
-			w, b = _fit_lda_binary(Xw[tr], y[tr], reg=float(best_reg), prior="empirical")
-			pred = _predict_linear(Xw[te], w, b)
+			w, b = _fit_lda_binary(X[tr], y[tr], reg=float(best_reg), prior="empirical")
+			pred = _predict_linear(X[te], w, b)
 			acc_outer.append(float(np.mean(pred == y[te])))
 		A = float(np.mean(acc_outer)) if acc_outer else float("nan")
 
-		# Shuffle baseline: shuffle training labels within each fold (keeps class counts per fold).
-		rng_w = np.random.default_rng(int(seed) + 1000003 * int(i))
+		# Shuffle baseline: shuffle training labels within each fold, evaluate on true test labels.
+		rng_sh = np.random.default_rng(int(seed) + 1000003 * int(ti))
 		acc_sh = []
 		for _ in range(int(max(1, n_shuffles))):
 			acc_k = []
 			for k_fold, (tr, te) in enumerate(folds):
-				ytr_sh = rng_w.permutation(y[tr])
-				w, b = _fit_lda_binary(Xw[tr], ytr_sh, reg=float(outer_regs[k_fold]), prior="empirical")
-				pred = _predict_linear(Xw[te], w, b)
+				ytr_sh = rng_sh.permutation(y[tr])
+				w, b = _fit_lda_binary(X[tr], ytr_sh, reg=float(outer_regs[k_fold]), prior="empirical")
+				pred = _predict_linear(X[te], w, b)
 				acc_k.append(float(np.mean(pred == y[te])))
 			acc_sh.append(float(np.mean(acc_k)) if acc_k else float("nan"))
 		A_sh = float(np.mean(acc_sh)) if acc_sh else float("nan")
-		return int(i), float(A), float(A_sh)
+		return int(ti), float(A), float(A_sh)
 
-	# Use all allocated cores by default (Slurm), but never more than W.
+	# Use all allocated cores by default (Slurm), but never more than T.
 	if n_jobs is None:
 		n_jobs = int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))
 	try:
 		n_jobs_i = int(n_jobs)
 	except Exception:
 		n_jobs_i = 1
-	n_jobs_i = int(max(1, min(int(n_jobs_i), int(W))))
+	n_jobs_i = int(max(1, min(int(n_jobs_i), int(T))))
 
-	if int(n_jobs_i) <= 1 or int(W) <= 1:
-		for i in range(int(W)):
-			_, A, A_sh = _score_one(int(i))
-			A_win[int(i)] = float(A)
-			A_shuf[int(i)] = float(A_sh)
+	if int(n_jobs_i) <= 1 or int(T) <= 1:
+		for ti in range(int(T)):
+			_, A, A_sh = _score_bin(int(ti))
+			A_t[int(ti)] = float(A)
+			A_shuf_t[int(ti)] = float(A_sh)
 	else:
 		with ThreadPoolExecutor(max_workers=int(n_jobs_i)) as ex:
-			for i, A, A_sh in ex.map(_score_one, range(int(W))):
-				A_win[int(i)] = float(A)
-				A_shuf[int(i)] = float(A_sh)
+			for ti, A, A_sh in ex.map(_score_bin, range(int(T))):
+				A_t[int(ti)] = float(A)
+				A_shuf_t[int(ti)] = float(A_sh)
+
+	deltaA_t = A_t - A_shuf_t
+
+	# Window score is mean(A(t)) - mean(A_shuf(t)) over bins in the window.
+	csA = np.concatenate([[0.0], np.cumsum(A_t, dtype=float)])
+	csB = np.concatenate([[0.0], np.cumsum(A_shuf_t, dtype=float)])
+	sumA = csA[t1s] - csA[t0s]
+	sumB = csB[t1s] - csB[t0s]
+	den = np.maximum(Ls.astype(float), 1.0)
+	A_win = (sumA / den).astype(float)
+	A_shuf = (sumB / den).astype(float)
+	deltaA = (A_win - A_shuf).astype(float)
 
 	win_t0 = tt[t0s].astype(float)
 	win_t1 = tt[np.maximum(t1s - 1, 0)].astype(float)
 	win_tc = tt[t0s + np.maximum((Ls - 1) // 2, 0)].astype(float)
 	win_len = Ls.astype(int)
 
-	deltaA = A_win - A_shuf
-	return win_t0, win_t1, win_tc, win_len, A_win, A_shuf, deltaA
+	return win_t0, win_t1, win_tc, win_len, A_win, A_shuf, deltaA, A_t, A_shuf_t, deltaA_t
 
 
 def _decode_press_from_latents(
@@ -1562,7 +1580,7 @@ def _decode_press_from_latents(
 	cfg: DecoderConfig,
 	compute_fixed_plane: bool = True,
 ) -> DecoderResult:
-	win_t0, win_t1, win_tc, win_len, A_win, A_shuf, deltaA = _decode_press_window_search_variable(
+	win_t0, win_t1, win_tc, win_len, A_win, A_shuf, deltaA, A_t, A_shuf_t, deltaA_t = _decode_press_window_search_variable(
 		lat_mu,
 		y=y,
 		dims=dims,
@@ -1578,7 +1596,7 @@ def _decode_press_from_latents(
 		seed=int(cfg.seed),
 	)
 
-	# Choose best window by deltaA; tie-break by shorter window then earlier.
+	# Choose best window by deltaA; tie-break by LONGER window then earlier.
 	if int(deltaA.size) < 1:
 		raise ValueError("No windows evaluated")
 	best = int(np.nanargmax(deltaA))
@@ -1587,8 +1605,8 @@ def _decode_press_from_latents(
 	cands = np.flatnonzero(np.isfinite(deltaA) & (np.abs(deltaA - best_val) <= 1e-12))
 	if int(cands.size) > 1:
 		lens = win_len[cands]
-		min_len = int(np.min(lens))
-		c2 = cands[lens == min_len]
+		max_len = int(np.max(lens))
+		c2 = cands[lens == max_len]
 		if int(c2.size) > 1:
 			# earliest start
 			best = int(c2[int(np.argmin(win_t0[c2]))])
@@ -1599,49 +1617,16 @@ def _decode_press_from_latents(
 	chosen_t1 = float(win_t1[best])
 	chosen_len = int(win_len[best])
 
-	t = np.asarray(t_sec, dtype=float).ravel()
-	T = int(t.size)
-	A_fixed = np.zeros((0,), dtype=float)
-	A_shuf_fixed = np.zeros((0,), dtype=float)
-	deltaA_fixed = np.zeros((0,), dtype=float)
+	# Bin-matched curves: A(t), A_shuf(t), deltaA(t).
+	# We compute these as part of the window search; return them for plotting.
 	if bool(compute_fixed_plane):
-		# Fit visualization-friendly plane on chosen window with equal priors.
-		# Re-enumerate windows to recover indices (same ordering).
-		minL = int(max(1, int(cfg.min_window_bins)))
-		maxL = int(max(minL, int(cfg.max_window_bins)))
-		maxL = int(min(maxL, T))
-		windows = []
-		for L in range(int(minL), int(maxL) + 1, int(max(1, int(cfg.len_step_bins)))):
-			for t0 in range(0, int(T) - int(L) + 1, int(max(1, int(cfg.start_step_bins)))):
-				windows.append((int(t0), int(t0 + L)))
-		best_t0, best_t1 = windows[int(best)] if windows else (0, int(T))
-		d = np.array([int(dims[0]), int(dims[1]), int(dims[2])], dtype=int)
-		Xw_best = np.mean(np.asarray(lat_mu[:, best_t0:best_t1, d], dtype=float), axis=1)
-		reg_plane = _select_reg_by_cv(
-			Xw_best,
-			y,
-			reg_grid_sel=tuple(float(x) for x in cfg.reg_grid),
-			n_splits_sel=int(cfg.n_splits),
-			seed_sel=int(cfg.seed) + 4242,
-			prior="equal",
-		)
-		w, b = _fit_lda_binary(Xw_best, y, reg=float(reg_plane), prior="equal")
-
-		# Score fixed plane across all time bins.
-		A_fixed = np.zeros((T,), dtype=float)
-		A_shuf_fixed = np.zeros((T,), dtype=float)
-		rng = np.random.default_rng(int(cfg.seed))
-		for ti in range(T):
-			Xt = np.asarray(lat_mu[:, ti, d], dtype=float)
-			pred = _predict_linear(Xt, w, b)
-			A_fixed[ti] = float(np.mean(pred == y))
-			acc_sh = []
-			for _ in range(int(max(1, cfg.n_shuffles))):
-				y_sh = rng.permutation(y)
-				# Keep the plane fixed; shuffle labels to estimate chance baseline.
-				acc_sh.append(float(np.mean(pred == y_sh)))
-			A_shuf_fixed[ti] = float(np.mean(acc_sh))
-		deltaA_fixed = A_fixed - A_shuf_fixed
+		A_fixed = np.asarray(A_t, dtype=float)
+		A_shuf_fixed = np.asarray(A_shuf_t, dtype=float)
+		deltaA_fixed = np.asarray(deltaA_t, dtype=float)
+	else:
+		A_fixed = np.zeros((0,), dtype=float)
+		A_shuf_fixed = np.zeros((0,), dtype=float)
+		deltaA_fixed = np.zeros((0,), dtype=float)
 
 	# Guidance scalar: chosen window deltaA (the window itself is chosen by max(deltaA)).
 	dec_score = float(deltaA[best])
