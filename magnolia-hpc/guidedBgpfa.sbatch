@@ -17,6 +17,7 @@ set -euo pipefail
 REPO_DIR=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO_DIR"
 
+echo "CWD: $(pwd), REPO_DIR: $REPO_DIR"
 mkdir -p magnolia-hpc/logs
 
 LOCAL_BASE="${SLURM_TMPDIR:-/local/${USER}/neuroada/${SLURM_JOB_ID}}"

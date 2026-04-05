@@ -311,3 +311,7 @@ for cuda compatibility:
 pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu121
 
 git add . && git commit -m "HPCwoods $(date '%m-%d %H:%M:%S')" && git push
+
+
+scancel <JOBID>
+to cancle job
