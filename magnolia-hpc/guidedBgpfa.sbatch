@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-REPO_DIR=$(cd "$(dirname "$0")/.." && pwd)
+REPO_DIR="${SLURM_SUBMIT_DIR:-$PWD}"
 cd "$REPO_DIR"
 
 echo "CWD: $(pwd), REPO_DIR: $REPO_DIR"
