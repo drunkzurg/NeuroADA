@@ -56,7 +56,7 @@ TRIAL_MAX: int = 150
 DS_TRIAL_TYPE: Literal["plus", "minus", "both"] = "plus"
 
 # Optional time window (seconds; applied after tensor building)
-DEFAULT_TMIN_SEC: float | None = 0.5
+DEFAULT_TMIN_SEC: float | None = -1
 DEFAULT_TMAX_SEC: float | None = 3.5
 
 # Output directory (relative to this script). All run artifacts are written here.

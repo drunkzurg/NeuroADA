@@ -1108,8 +1108,8 @@ def inspect_latent_cloud_widget(ds: LatentsDataset) -> None:
 					c = trial_per.astype(float)
 					cmap = "viridis"
 				elif cmode == "behavior":
-					c = beh_per.astype(float)
-					cmap = "tab10"
+					colors = np.where(beh_per > 0, "#2b6cb0", "#d53f8c")
+					cloud_sc = ax.scatter(X[:, 0], X[:, 1], X[:, 2], c=colors, s=6, alpha=alpha, linewidths=0)
 				elif cmode == "ds":
 					if ds_per is None:
 						cloud_sc = ax.scatter(X[:, 0], X[:, 1], X[:, 2], c="0.45", s=6, alpha=alpha, linewidths=0)
