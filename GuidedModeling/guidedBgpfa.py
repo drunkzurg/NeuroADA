@@ -543,7 +543,6 @@ def fit_bgpfa_guided(
 		order = np.argsort(-dim_scales)
 		dims = _choose_decoder_dims(order=order, cfg=dec_cfg, d_fit=int(cfg.d_fit))
 
-		# Window search decode.
 		dec_tmp = _decode_press_from_latents(
 			lat_mu=lat_mu,
 			t_sec=np.asarray(t_sec, dtype=float),
@@ -553,6 +552,9 @@ def fit_bgpfa_guided(
 			compute_fixed_plane=False,
 		)
 		score = float(dec_tmp.dec_score)
+		chosen_t0 = float(dec_tmp.chosen_window[0])
+		chosen_t1 = float(dec_tmp.chosen_window[1])
+		chosen_len_bins = int(dec_tmp.chosen_window_len_bins)
 
 		state_now = _state_dict_cpu()
 		last_eval_state = dict(state_now)
@@ -565,9 +567,9 @@ def fit_bgpfa_guided(
 		steps_hist.append(int(step))
 		passes_hist.append(float(step))
 		score_hist.append(float(score))
-		chosen_t0_hist.append(float(dec_tmp.chosen_window[0]))
-		chosen_t1_hist.append(float(dec_tmp.chosen_window[1]))
-		chosen_len_hist.append(int(dec_tmp.chosen_window_len_bins))
+		chosen_t0_hist.append(float(chosen_t0))
+		chosen_t1_hist.append(float(chosen_t1))
+		chosen_len_hist.append(int(chosen_len_bins))
 
 		# Plateau + dip logic uses successive eval-to-eval changes.
 		if prev_eval_score is not None and prev_eval_steps is not None and prev_eval_state is not None:
@@ -610,8 +612,8 @@ def fit_bgpfa_guided(
 					f"{float(score):.6g}",
 					str(int(plateau_streak)),
 					str(int(decline_streak)),
-					f"({float(dec_tmp.chosen_window[0]):.3f},{float(dec_tmp.chosen_window[1]):.3f})",
-					str(int(dec_tmp.chosen_window_len_bins)),
+					f"({float(chosen_t0):.3f},{float(chosen_t1):.3f})",
+					str(int(chosen_len_bins)),
 					f"{int(dims[0])},{int(dims[1])},{int(dims[2])}",
 				]
 			)
@@ -842,6 +844,8 @@ def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 	parser.add_argument("--rat-id", type=int, default=(int(DEFAULT_RAT_ID) if DEFAULT_RAT_ID is not None else None))
 	parser.add_argument("--tmin", type=_parse_optional_float, default=DEFAULT_TMIN_SEC)
 	parser.add_argument("--tmax", type=_parse_optional_float, default=DEFAULT_TMAX_SEC)
+	parser.add_argument("--max-steps", type=int, default=int(BgpfaConfig().max_steps))
+	parser.add_argument("--steps-per-eval", type=int, default=int(BgpfaConfig().steps_per_eval))
 	args = parser.parse_args(argv)
 
 	csv_args = list(args.csv) if args.csv else list(DEFAULT_CSV_PATHS)
@@ -866,7 +870,7 @@ def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 	return GuidedRunConfig(
 		mode=str(args.mode).lower(),
 		selection=selection,
-		bgpfa=BgpfaConfig(),
+		bgpfa=BgpfaConfig(max_steps=int(args.max_steps), steps_per_eval=int(args.steps_per_eval)),
 		decoder=DecoderConfig(),
 		subjects=subjects,
 	)
@@ -1156,6 +1160,8 @@ def _choose_decoder_dims(*, order: np.ndarray, cfg: DecoderConfig, d_fit: int) -
 		return (0, 1, 2)
 	d = tuple(int(x) for x in ord[:3].tolist())
 	return d  # type: ignore
+
+
 
 
 def _decode_press_window_search_variable(

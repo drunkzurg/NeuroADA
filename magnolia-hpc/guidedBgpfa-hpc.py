@@ -26,6 +26,7 @@ import socket
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
@@ -84,9 +85,9 @@ class BgpfaConfig:
 	d_fit: int = 5
 	ell0_bins: float = 4.0
 	rho: float = 2.0
-	max_steps: int = 8500
+	max_steps: int = 15000
 	n_mc: int = 50
-	lrate: float = 3e-2
+	lrate: float = 3e-3
 	ard: bool = True
 	learn_sigma: bool = False
 
@@ -508,30 +509,6 @@ def fit_bgpfa_guided(
 		dims_manual=dec_cfg.dims_manual,
 	)
 
-	# Further speed-up: during guided training, select a best window ONCE and then
-	# only score that fixed window each eval. This preserves the intended
-	# semantics: peak is used only to choose the window; the guidance scalar is the
-	# chosen-window deltaA.
-	guidance_window_select_cfg = DecoderConfig(
-		min_window_bins=int(guidance_dec_cfg.min_window_bins),
-		max_window_bins=int(guidance_dec_cfg.max_window_bins),
-		start_step_bins=int(guidance_dec_cfg.start_step_bins),
-		len_step_bins=int(guidance_dec_cfg.len_step_bins),
-		n_splits=int(guidance_dec_cfg.n_splits),
-		n_shuffles=int(min(3, int(guidance_dec_cfg.n_shuffles))),
-		reg=float(guidance_dec_cfg.reg),
-		seed=int(guidance_dec_cfg.seed),
-		dims_mode=guidance_dec_cfg.dims_mode,
-		dims_manual=guidance_dec_cfg.dims_manual,
-	)
-
-	guidance_folds = _stratified_kfold_indices(
-		np.asarray(press_mask, dtype=int),
-		int(guidance_dec_cfg.n_splits),
-		np.random.default_rng(int(guidance_dec_cfg.seed)),
-	)
-	guidance_window_bins: tuple[int, int] | None = None
-
 	def _state_dict_cpu() -> dict[str, object]:
 		return {k: v.detach().cpu().clone() for (k, v) in mod.state_dict().items()}
 
@@ -576,63 +553,19 @@ def fit_bgpfa_guided(
 		order = np.argsort(-dim_scales)
 		dims = _choose_decoder_dims(order=order, cfg=dec_cfg, d_fit=int(cfg.d_fit))
 
-		nonlocal guidance_window_bins
-
-		# Select a fixed window once (cheap-ish search) then score only that window.
-		if guidance_window_bins is None:
-			win_t0, win_t1, win_tc, win_len, A_win, A_shuf, deltaA = _decode_press_window_search_variable(
-				lat_mu,
-				y=np.asarray(press_mask, dtype=int),
-				dims=dims,
-				t_sec=np.asarray(t_sec, dtype=float),
-				min_window_bins=int(guidance_window_select_cfg.min_window_bins),
-				max_window_bins=int(guidance_window_select_cfg.max_window_bins),
-				start_step_bins=int(guidance_window_select_cfg.start_step_bins),
-				len_step_bins=int(guidance_window_select_cfg.len_step_bins),
-				n_splits=int(guidance_window_select_cfg.n_splits),
-				n_shuffles=int(guidance_window_select_cfg.n_shuffles),
-				reg=float(guidance_window_select_cfg.reg),
-				seed=int(guidance_window_select_cfg.seed),
-			)
-			if int(deltaA.size) < 1:
-				raise RuntimeError("Guidance window selection produced no windows")
-			best = int(np.nanargmax(deltaA))
-			best_val = float(deltaA[best])
-			cands = np.flatnonzero(np.isfinite(deltaA) & (np.abs(deltaA - best_val) <= 1e-12))
-			if int(cands.size) > 1:
-				lens = np.asarray(win_len, dtype=int)[cands]
-				min_len = int(np.min(lens))
-				c2 = cands[lens == min_len]
-				if int(c2.size) > 1:
-					best = int(c2[int(np.argmin(np.asarray(win_t0, dtype=float)[c2]))])
-				else:
-					best = int(c2[0])
-			windows_bins = _enumerate_windows_bins(
-				int(T),
-				min_window_bins=int(guidance_window_select_cfg.min_window_bins),
-				max_window_bins=int(guidance_window_select_cfg.max_window_bins),
-				start_step_bins=int(guidance_window_select_cfg.start_step_bins),
-				len_step_bins=int(guidance_window_select_cfg.len_step_bins),
-			)
-			guidance_window_bins = windows_bins[int(best)] if windows_bins else (0, int(T))
-
-		best_t0, best_t1 = guidance_window_bins
-		score = float(
-			_decode_press_single_window_deltaA(
-				lat_mu=lat_mu,
-				y=np.asarray(press_mask, dtype=int),
-				dims=dims,
-				folds=guidance_folds,
-				t0=int(best_t0),
-				t1=int(best_t1),
-				n_shuffles=int(guidance_dec_cfg.n_shuffles),
-				reg=float(guidance_dec_cfg.reg),
-				seed=int(guidance_dec_cfg.seed),
-			)
+		# Full window enumeration every eval (controlled only by steps_per_eval).
+		dec_tmp = _decode_press_from_latents(
+			lat_mu=lat_mu,
+			t_sec=np.asarray(t_sec, dtype=float),
+			y=np.asarray(press_mask, dtype=int),
+			dims=dims,
+			cfg=guidance_dec_cfg,
+			compute_fixed_plane=False,
 		)
-		chosen_t0 = float(np.asarray(t_sec, dtype=float).ravel()[int(best_t0)])
-		chosen_t1 = float(np.asarray(t_sec, dtype=float).ravel()[int(best_t1 - 1)])
-		chosen_len = int(best_t1 - best_t0)
+		score = float(dec_tmp.dec_score)
+		chosen_t0 = float(dec_tmp.chosen_window[0])
+		chosen_t1 = float(dec_tmp.chosen_window[1])
+		chosen_len = int(dec_tmp.chosen_window_len_bins)
 
 		state_now = _state_dict_cpu()
 		last_eval_state = dict(state_now)
@@ -996,6 +929,7 @@ def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 	parser.add_argument("--trial-max", type=int, default=int(TRIAL_MAX))
 	parser.add_argument("--ds-trial-type", default=str(DS_TRIAL_TYPE), choices=["plus", "minus", "both"])
 	parser.add_argument("--max-steps", type=int, default=int(BgpfaConfig().max_steps))
+	parser.add_argument("--steps-per-eval", type=int, default=int(BgpfaConfig().steps_per_eval))
 	args = parser.parse_args(argv)
 
 	csv_root = Path(args.csv_root).expanduser().resolve() if args.csv_root else None
@@ -1025,7 +959,7 @@ def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 	return GuidedRunConfig(
 		mode=str(args.mode).lower(),
 		selection=selection,
-		bgpfa=BgpfaConfig(max_steps=int(args.max_steps)),
+		bgpfa=BgpfaConfig(max_steps=int(args.max_steps), steps_per_eval=int(args.steps_per_eval)),
 		decoder=DecoderConfig(),
 		subjects=subjects,
 		runs_dir=(str(args.runs_dir) if args.runs_dir is not None else None),
@@ -1370,76 +1304,6 @@ def _choose_decoder_dims(*, order: np.ndarray, cfg: DecoderConfig, d_fit: int) -
 	return d  # type: ignore
 
 
-def _enumerate_windows_bins(
-	T: int,
-	*,
-	min_window_bins: int,
-	max_window_bins: int,
-	start_step_bins: int,
-	len_step_bins: int,
-) -> list[tuple[int, int]]:
-	T = int(T)
-	if T <= 0:
-		return []
-	minL = int(max(1, int(min_window_bins)))
-	maxL = int(max(minL, int(max_window_bins)))
-	maxL = int(min(maxL, T))
-	start_step_bins = int(max(1, int(start_step_bins)))
-	len_step_bins = int(max(1, int(len_step_bins)))
-	windows: list[tuple[int, int]] = []
-	for L in range(int(minL), int(maxL) + 1, int(len_step_bins)):
-		for t0 in range(0, int(T) - int(L) + 1, int(start_step_bins)):
-			windows.append((int(t0), int(t0 + L)))
-	if not windows:
-		windows = [(0, int(T))]
-	return windows
-
-
-def _decode_press_single_window_deltaA(
-	*,
-	lat_mu: np.ndarray,
-	y: np.ndarray,
-	dims: tuple[int, int, int],
-	folds,
-	t0: int,
-	t1: int,
-	n_shuffles: int,
-	reg: float,
-	seed: int,
-) -> float:
-	lat_mu = np.asarray(lat_mu, dtype=float)
-	y = np.asarray(y, dtype=int).ravel()
-	if lat_mu.ndim != 3:
-		raise ValueError("lat_mu must be (n_trials,T,d)")
-	n_trials, T, d_fit = (int(lat_mu.shape[0]), int(lat_mu.shape[1]), int(lat_mu.shape[2]))
-	if int(y.size) != int(n_trials):
-		raise ValueError("y must match n_trials")
-	t0 = int(max(0, min(int(t0), int(T - 1))))
-	t1 = int(max(int(t0 + 1), min(int(t1), int(T))))
-	d = np.array([int(dims[0]), int(dims[1]), int(dims[2])], dtype=int)
-	Xw = np.mean(lat_mu[:, t0:t1, d], axis=1)
-
-	acc = []
-	for tr, te in folds:
-		w, b = _fit_lda_binary(Xw[tr], y[tr], reg=float(reg), prior="empirical")
-		pred = _predict_linear(Xw[te], w, b)
-		acc.append(float(np.mean(pred == y[te])))
-	A = float(np.mean(acc))
-
-	rng = np.random.default_rng(int(seed))
-	acc_sh = []
-	for _ in range(int(max(1, n_shuffles))):
-		y_sh = rng.permutation(y)
-		acc_k = []
-		for tr, te in folds:
-			w, b = _fit_lda_binary(Xw[tr], y_sh[tr], reg=float(reg), prior="empirical")
-			pred = _predict_linear(Xw[te], w, b)
-			acc_k.append(float(np.mean(pred == y_sh[te])))
-		acc_sh.append(float(np.mean(acc_k)))
-	A_shuf = float(np.mean(acc_sh))
-	return float(A - A_shuf)
-
-
 def _decode_press_window_search_variable(
 	lat_mu: np.ndarray,
 	*,
@@ -1454,6 +1318,7 @@ def _decode_press_window_search_variable(
 	n_shuffles: int,
 	reg: float,
 	seed: int,
+	n_jobs: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
 	lat_mu = np.asarray(lat_mu, dtype=float)
 	y = np.asarray(y, dtype=int).ravel()
@@ -1472,50 +1337,83 @@ def _decode_press_window_search_variable(
 	start_step_bins = int(max(1, start_step_bins))
 	len_step_bins = int(max(1, len_step_bins))
 
-	# enumerate windows
-	windows: list[tuple[int, int]] = []
+	# Enumerate windows (ordering must remain stable for tie-break rules downstream).
+	windows_t0: list[int] = []
+	windows_t1: list[int] = []
 	for L in range(int(minL), int(maxL) + 1, int(len_step_bins)):
 		for t0 in range(0, int(T) - int(L) + 1, int(start_step_bins)):
-			windows.append((int(t0), int(t0 + L)))
-	if not windows:
-		windows = [(0, int(T))]
+			windows_t0.append(int(t0))
+			windows_t1.append(int(t0 + L))
+	if not windows_t0:
+		windows_t0 = [0]
+		windows_t1 = [int(T)]
 
-	W = int(len(windows))
-	win_t0 = np.zeros((W,), dtype=float)
-	win_t1 = np.zeros((W,), dtype=float)
-	win_tc = np.zeros((W,), dtype=float)
-	win_len = np.zeros((W,), dtype=int)
+	t0s = np.asarray(windows_t0, dtype=int)
+	t1s = np.asarray(windows_t1, dtype=int)
+	Ls = (t1s - t0s).astype(int)
+	W = int(t0s.size)
+
+	# Fixed folds for this evaluation.
+	rng_folds = np.random.default_rng(int(seed))
+	folds = _stratified_kfold_indices(y, int(n_splits), rng_folds)
+
+	# Precompute window-mean features for all windows via cumulative sums.
+	d = np.array([int(dims[0]), int(dims[1]), int(dims[2])], dtype=int)
+	lat_d = np.asarray(lat_mu[:, :, d], dtype=float)  # (n_trials,T,3)
+	cs = np.cumsum(lat_d, axis=1, dtype=float)
+	cs = np.concatenate([np.zeros((int(n_trials), 1, 3), dtype=float), cs], axis=1)  # (n_trials,T+1,3)
+	diff = cs[:, t1s, :] - cs[:, t0s, :]
+	Xw_all = diff / np.maximum(Ls[None, :, None].astype(float), 1.0)
+
 	A_win = np.zeros((W,), dtype=float)
 	A_shuf = np.zeros((W,), dtype=float)
 
-	rng = np.random.default_rng(int(seed))
-	folds = _stratified_kfold_indices(y, int(n_splits), rng)
-
-	d = np.array([int(dims[0]), int(dims[1]), int(dims[2])], dtype=int)
-	for i, (t0, t1) in enumerate(windows):
-		Xw = np.mean(lat_mu[:, t0:t1, d], axis=1)
+	def _score_one(i: int) -> tuple[int, float, float]:
+		Xw = np.asarray(Xw_all[:, int(i), :], dtype=float)
 		acc = []
 		for tr, te in folds:
 			w, b = _fit_lda_binary(Xw[tr], y[tr], reg=float(reg), prior="empirical")
 			pred = _predict_linear(Xw[te], w, b)
 			acc.append(float(np.mean(pred == y[te])))
-		A_win[i] = float(np.mean(acc))
+		A = float(np.mean(acc))
 
+		rng_w = np.random.default_rng(int(seed) + 1000003 * int(i))
 		acc_sh = []
 		for _ in range(int(max(1, n_shuffles))):
-			y_sh = rng.permutation(y)
+			y_sh = rng_w.permutation(y)
 			acc_k = []
 			for tr, te in folds:
 				w, b = _fit_lda_binary(Xw[tr], y_sh[tr], reg=float(reg), prior="empirical")
 				pred = _predict_linear(Xw[te], w, b)
 				acc_k.append(float(np.mean(pred == y_sh[te])))
 			acc_sh.append(float(np.mean(acc_k)))
-		A_shuf[i] = float(np.mean(acc_sh))
+		A_sh = float(np.mean(acc_sh))
+		return int(i), float(A), float(A_sh)
 
-		win_t0[i] = float(tt[int(t0)])
-		win_t1[i] = float(tt[int(t1 - 1)])
-		win_tc[i] = float(tt[int(t0 + (int(t1 - t0) - 1) // 2)])
-		win_len[i] = int(t1 - t0)
+	# Use all allocated cores by default (Slurm), but never more than W.
+	if n_jobs is None:
+		n_jobs = int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))
+	try:
+		n_jobs_i = int(n_jobs)
+	except Exception:
+		n_jobs_i = 1
+	n_jobs_i = int(max(1, min(int(n_jobs_i), int(W))))
+
+	if int(n_jobs_i) <= 1 or int(W) <= 1:
+		for i in range(int(W)):
+			_, A, A_sh = _score_one(int(i))
+			A_win[int(i)] = float(A)
+			A_shuf[int(i)] = float(A_sh)
+	else:
+		with ThreadPoolExecutor(max_workers=int(n_jobs_i)) as ex:
+			for i, A, A_sh in ex.map(_score_one, range(int(W))):
+				A_win[int(i)] = float(A)
+				A_shuf[int(i)] = float(A_sh)
+
+	win_t0 = tt[t0s].astype(float)
+	win_t1 = tt[np.maximum(t1s - 1, 0)].astype(float)
+	win_tc = tt[t0s + np.maximum((Ls - 1) // 2, 0)].astype(float)
+	win_len = Ls.astype(int)
 
 	deltaA = A_win - A_shuf
 	return win_t0, win_t1, win_tc, win_len, A_win, A_shuf, deltaA
