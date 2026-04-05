@@ -1,11 +1,11 @@
 #!/bin/bash
-#SBATCH --time=14:00:00
+#SBATCH --time=09:55:00
 #SBATCH --job-name=guided_bgpfa
 #SBATCH --partition=gpuq
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=24
+#SBATCH --cpus-per-task=16
 #SBATCH --mem=250G
 #SBATCH --output=magnolia-hpc/logs/%x.%j.out
 #SBATCH --error=magnolia-hpc/logs/%x.%j.err
