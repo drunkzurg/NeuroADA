@@ -394,6 +394,13 @@ def fit_bgpfa_guided(
 	if int(t_sec.size) != int(T):
 		raise ValueError("t_sec must match Y_trials time dimension")
 
+	# mgplvm BFA can error if latent dimension exceeds available cells (ARD dim_scale vs x mismatch).
+	# Keep requested d_fit as an upper bound, but clamp to n_cells for safety.
+	d_fit_req = int(cfg.d_fit)
+	d_fit_eff = int(max(1, min(int(d_fit_req), int(n_cells))))
+	if d_fit_eff != d_fit_req:
+		print(f"note: clamping d_fit {d_fit_req} -> {d_fit_eff} (n_cells={n_cells})")
+
 	# Estimate measurement noise sigma (per cell).
 	sigma_cells, sigma_t, sigma_mode = _estimate_sigma_from_trials(
 		Y_trials,
@@ -417,14 +424,14 @@ def fit_bgpfa_guided(
 		sigma=torch.tensor(sigma_cells, dtype=torch.get_default_dtype()),
 		learn_sigma=bool(cfg.learn_sigma),
 	)
-	manif = mgp.manifolds.Euclid(T, int(cfg.d_fit))
+	manif = mgp.manifolds.Euclid(T, int(d_fit_eff))
 	var_dist = mgp.rdist.GP_circ(manif, T, n_trials, fit_ts, _scale=1, ell=float(cfg.ell0_bins))
 	lprior = mgp.lpriors.Null(manif)
 
 	mod = mgp.models.Lvgplvm(
 		n_cells,
 		T,
-		int(cfg.d_fit),
+		int(d_fit_eff),
 		n_trials,
 		var_dist,
 		lprior,
@@ -519,7 +526,8 @@ def fit_bgpfa_guided(
 			"init": {
 				"n_cells": int(n_cells),
 				"T": int(T),
-				"d_fit": int(cfg.d_fit),
+				"d_fit": int(d_fit_eff),
+				"d_fit_requested": int(d_fit_req),
 				"n_trials": int(n_trials),
 				"ell0_bins": float(cfg.ell0_bins),
 				"rho": float(cfg.rho),
@@ -550,7 +558,7 @@ def fit_bgpfa_guided(
 		lat_mu = mod.lat_dist.lat_mu.detach().cpu().numpy().astype(float)  # (n_trials,T,d)
 		dim_scales = mod.obs.dim_scale.detach().cpu().numpy().flatten().astype(float)
 		order = np.argsort(-dim_scales)
-		dims = _choose_decoder_dims(order=order, cfg=dec_cfg, d_fit=int(cfg.d_fit))
+		dims = _choose_decoder_dims(order=order, cfg=dec_cfg, d_fit=int(d_fit_eff))
 
 		# Full window enumeration every eval (controlled only by steps_per_eval).
 		dec_tmp = _decode_press_from_latents(
@@ -695,7 +703,8 @@ def fit_bgpfa_guided(
 	order_best = np.argsort(-dim_scales)
 
 	model_info: dict[str, object] = {
-		"d_fit": int(cfg.d_fit),
+		"d_fit": int(d_fit_eff),
+		"d_fit_requested": int(d_fit_req),
 		"ell0_bins": float(cfg.ell0_bins),
 		"rho": float(cfg.rho),
 		"ard": bool(cfg.ard),
