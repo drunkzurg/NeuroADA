@@ -51,7 +51,7 @@ DEFAULT_CSV_PATHS: list[str] = ["PFC_con_6.csv"]
 
 # Trial-range selection / semantics
 DEFAULT_RAT_ID: int | None = 1
-TRIAL_MIN: int = 50
+TRIAL_MIN: int = 51
 TRIAL_MAX: int = 150
 DS_TRIAL_TYPE: Literal["plus", "minus", "both"] = "plus"
 
