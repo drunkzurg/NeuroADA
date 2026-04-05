@@ -24,6 +24,7 @@ LOCAL_BASE="${SLURM_TMPDIR:-/local/${USER}/neuroada/${SLURM_JOB_ID}}"
 mkdir -p "$LOCAL_BASE/tmp" "$LOCAL_BASE/pip-cache"
 export TMPDIR="$LOCAL_BASE/tmp"
 export PIP_CACHE_DIR="$LOCAL_BASE/pip-cache"
+export AUTO_GIT_PUSH=1
 
 module purge
 module load cuda12.8/toolkit/12.8.1
@@ -38,15 +39,14 @@ source "$VENV/bin/activate"
 python -m pip install -r magnolia-hpc/requirements.txt
 
 export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-16}"
-export MKL_NUM_THREADS="$OMP_NUM_THREADS"
-export OPENBLAS_NUM_THREADS="$OMP_NUM_THREADS"
-export NUMEXPR_NUM_THREADS="$OMP_NUM_THREADS"
+export MKL_NUM_THREADS="1"
+export OPENBLAS_NUM_THREADS="1"
+export NUMEXPR_NUM_THREADS="1"
 export NCCL_DEBUG=INFO
 
 python magnolia-hpc/guidedBgpfa-hpc.py \
   --run-id "$SLURM_JOB_ID" \
-  --runs-dir "$REPO_DIR/magnolia-hpc/runs-seen" \
-  --mode decode_press
+  --runs-dir "$REPO_DIR/magnolia-hpc/runs-seen"
 
 if [ "${AUTO_GIT_PUSH:-0}" = "1" ]; then
   if [ -n "$(git status --porcelain)" ]; then

@@ -1,4 +1,4 @@
-"""guidedBgpfa.py — decoder-guided bGPFA (self-contained)
+"""guidedBgpfa-hpc.py — decoder-guided bGPFA
 
 This module is a *single-program* entrypoint intended to:
 1) Build the trial-range tensor with this project's semantics.
@@ -14,13 +14,14 @@ It exports exactly one checkpoint per run, chosen by the stop condition:
 - Dip stop: export the model right before the dip starts (first decreasing eval)
 - Otherwise: export the last eval at max_steps
 
-Example cli: python guidedBgpfa.py PFC_con_6.csv --mode decode_press --rat-id 1 --tmin 0.5 --tmax 3.5
+Example: python magnolia-hpc/guidedBgpfa-hpc.py PFC_con_6.csv --rat-id 1 --tmin 0.5 --tmax 3.5
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import socket
 import subprocess
@@ -44,8 +45,9 @@ import matplotlib.pyplot as plt
 # Defaults (CLI overrides a small subset)
 # ============================================================
 
-DEFAULT_MODE: Literal["decode_press", "decode_condition", "decode_cue"] = "decode_press"
-DEFAULT_CSV_PATHS: list[str] = ["../csv_out/PFC_con_6.csv"]
+# Used when no positional CSV args are provided (e.g. sbatch invocation).
+# Resolved via _resolve_input_path (cwd first, then this script directory).
+DEFAULT_CSV_PATHS: list[str] = ["PFC_con_6.csv"]
 
 # Trial-range selection / semantics
 DEFAULT_RAT_ID: int | None = 1
@@ -75,7 +77,7 @@ CSV_N_META_COLS: int = 5
 
 
 # ============================================================
-# bGPFA hyperparameters (scaffold)
+# bGPFA hyperparameters
 # ============================================================
 
 
@@ -111,7 +113,7 @@ class BgpfaConfig:
 
 
 # ============================================================
-# Decoder hyperparameters (scaffold)
+# Decoder hyperparameters
 # ============================================================
 
 
@@ -129,8 +131,11 @@ class DecoderConfig:
 
 	# CV + shuffle baseline
 	n_splits: int = 5
+	# Inner CV (for selecting LDA regularization on each outer fold)
+	n_splits_inner: int = 3
 	n_shuffles: int = 50
-	reg: float = 1e-6
+	# Window decoding uses nested CV over this grid.
+	reg_grid: tuple[float, ...] = (1e-6, 1e-4, 1e-2, 1.0, 10.0)
 	seed: int = 0
 
 	# Feature selection
@@ -158,7 +163,6 @@ class SubjectSpec:
 
 @dataclass(frozen=True)
 class GuidedRunConfig:
-	mode: Literal["decode_press", "decode_condition", "decode_cue"]
 	selection: TrialSelection
 	bgpfa: BgpfaConfig
 	decoder: DecoderConfig
@@ -168,13 +172,13 @@ class GuidedRunConfig:
 
 
 # ============================================================
-# Results containers (scaffold)
+# Results containers
 # ============================================================
 
 
 @dataclass(frozen=True)
 class BgpfaFitResult:
-	"""Placeholder container for fitted bGPFA outputs."""
+	"""Fitted bGPFA outputs."""
 	lat_mu: np.ndarray  # (n_trials, T, d_fit)
 	order: np.ndarray  # (d_fit,)
 	t_sec: np.ndarray  # (T,)
@@ -193,7 +197,7 @@ class BgpfaFitResult:
 
 @dataclass(frozen=True)
 class DecoderResult:
-	"""Placeholder container for decoder outputs."""
+	"""Decoder outputs."""
 	win_t0: np.ndarray
 	win_t1: np.ndarray
 	win_tc: np.ndarray
@@ -220,23 +224,12 @@ class GuidedHistory:
 
 
 # ============================================================
-# Core pipeline functions (STUBS; implement later)
+# Core pipeline functions
 # ============================================================
 
 
 def build_trial_range_tensor_for_subject(*, subject: SubjectSpec, selection: TrialSelection):
 	"""Load a CSV and build Y_trials + labels according to project semantics.
-
-	Expected to return (scaffold):
-	- Y_trials: (n_trials, n_cells, T)
-	- t_sec: (T,)
-	- trial_nums: (n_trials,)
-	- press_mask: (n_trials,)
-	- trial_type: (n_trials,) or None
-	- behavior: (n_trials,) or None (raw)
-	- condition: str | None
-	- rat_id: int
-	- cell_ids: (n_cells,)
 	"""
 	df, t_sec_full, n_bins = _read_neuro_csv(Path(subject.csv_path))
 
@@ -502,8 +495,9 @@ def fit_bgpfa_guided(
 		start_step_bins=int(dec_cfg.start_step_bins),
 		len_step_bins=int(dec_cfg.len_step_bins),
 		n_splits=int(min(3, int(dec_cfg.n_splits))),
+		n_splits_inner=int(min(3, int(dec_cfg.n_splits_inner))),
 		n_shuffles=int(min(10, int(dec_cfg.n_shuffles))),
-		reg=float(dec_cfg.reg),
+		reg_grid=tuple(float(x) for x in dec_cfg.reg_grid),
 		seed=int(dec_cfg.seed),
 		dims_mode=dec_cfg.dims_mode,
 		dims_manual=dec_cfg.dims_manual,
@@ -740,18 +734,9 @@ def fit_bgpfa_guided(
 	)
 
 
-def decode_from_latents_guided(*, fit: BgpfaFitResult, mode: Literal["decode_press", "decode_condition", "decode_cue"], cfg: DecoderConfig) -> DecoderResult:
-	"""Run the requested decoder mode on latents.
 
-	For now we will implement:
-	- decode_press: y = press_mask
-
-	Later:
-	- decode_condition: y = condition label (per trial or per subject)
-	- decode_cue: y = cue type / trial_type (DS+/DS- or multi-class)
-	"""
-	if str(mode).lower() != "decode_press":
-		raise NotImplementedError("Scaffold: only decode_press is implemented")
+def decode_from_latents_guided(*, fit: BgpfaFitResult, cfg: DecoderConfig) -> DecoderResult:
+	"""Decode press vs non-press from inferred latents."""
 	lat_mu = np.asarray(fit.lat_mu, dtype=float)
 	t_sec = np.asarray(fit.t_sec, dtype=float)
 	y = np.asarray(fit.press_mask, dtype=int)
@@ -761,13 +746,7 @@ def decode_from_latents_guided(*, fit: BgpfaFitResult, mode: Literal["decode_pre
 
 
 def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRunConfig, fit: BgpfaFitResult, dec: DecoderResult) -> None:
-	"""Export plots/NPZs.
-
-	Planned outputs:
-	- bGPFA latents NPZ (schema compatible with masterDecoder.py)
-	- Combined plot: window-search + fixed-plane scoring over time
-	- 3D plane widget (interactive) optional; save a static view optionally
-	"""
+	"""Export NPZ + plots for one run."""
 	out_dir = Path(out_dir)
 	out_dir.mkdir(parents=True, exist_ok=True)
 	stem = Path(subject.csv_path).stem
@@ -921,7 +900,6 @@ def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 	parser.add_argument("--csv-root", default=None, help="Optional root for relative CSV paths")
 	parser.add_argument("--runs-dir", default=None, help="Root directory for run outputs (default: magnolia-hpc/runs)")
 	parser.add_argument("--run-id", default=None, help="Run identifier (default: $SLURM_JOB_ID or timestamp)")
-	parser.add_argument("--mode", default=str(DEFAULT_MODE), choices=["decode_press", "decode_condition", "decode_cue"])
 	parser.add_argument("--rat-id", type=int, default=(int(DEFAULT_RAT_ID) if DEFAULT_RAT_ID is not None else None))
 	parser.add_argument("--tmin", type=_parse_optional_float, default=DEFAULT_TMIN_SEC)
 	parser.add_argument("--tmax", type=_parse_optional_float, default=DEFAULT_TMAX_SEC)
@@ -934,10 +912,9 @@ def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 
 	csv_root = Path(args.csv_root).expanduser().resolve() if args.csv_root else None
 
-	# If no CSVs are provided, prefer local magnolia-hpc copies.
-	# Keep this to a single default file to avoid accidental large multi-run jobs.
-	default_csvs = ["PFC_con_6.csv"]
-	csv_args = list(args.csv) if args.csv else default_csvs
+	# If no CSVs are provided, fall back to defaults defined at the top of this file.
+	# Keep this list small to avoid accidental multi-run jobs.
+	csv_args = list(args.csv) if args.csv else list(DEFAULT_CSV_PATHS)
 	if not csv_args:
 		raise ValueError("No CSV paths provided")
 
@@ -957,7 +934,6 @@ def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 	)
 
 	return GuidedRunConfig(
-		mode=str(args.mode).lower(),
 		selection=selection,
 		bgpfa=BgpfaConfig(max_steps=int(args.max_steps), steps_per_eval=int(args.steps_per_eval)),
 		decoder=DecoderConfig(),
@@ -996,9 +972,6 @@ def _resolve_run_paths(*, runs_dir_arg: str | None, run_id_arg: str | None) -> R
 
 def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 	"""Run the full pipeline.
-
-	Scaffold behavior:
-	- Runs each selected (csv_path, rat_id) independently and exports per-run outputs.
 	"""
 	# Output root: one directory per run (default: magnolia-hpc/runs/<run_id>/).
 	run_paths = _resolve_run_paths(runs_dir_arg=cfg.runs_dir, run_id_arg=cfg.run_id)
@@ -1012,7 +985,7 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 			f.write("run\teval\tsteps\tscore\tplateau\tdecline\twin\tlen_bins\tdims\n")
 	for subj in cfg.subjects:
 		rat_id_msg = subj.rat_id
-		print(f"guidedBgpfa | mode={cfg.mode} | csv={subj.csv_path} | rat_id={rat_id_msg}")
+		print(f"guidedBgpfa | csv={subj.csv_path} | rat_id={rat_id_msg}")
 		print(
 			f"trial range: {cfg.selection.trial_min}-{cfg.selection.trial_max} | "
 			f"DS_TRIAL_TYPE={cfg.selection.ds_trial_type} | "
@@ -1061,7 +1034,7 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 				"# decoder: "
 				+ f"minL={cfg.decoder.min_window_bins} maxL={cfg.decoder.max_window_bins} "
 				+ f"start_step={cfg.decoder.start_step_bins} len_step={cfg.decoder.len_step_bins} "
-				+ f"n_splits={cfg.decoder.n_splits} n_shuffles={cfg.decoder.n_shuffles} reg={cfg.decoder.reg}\n"
+				+ f"n_splits={cfg.decoder.n_splits} n_shuffles={cfg.decoder.n_shuffles} reg_grid={list(cfg.decoder.reg_grid)}\n"
 			)
 
 		# 2) Fit bGPFA
@@ -1083,7 +1056,7 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 		)
 
 		# 3) Decode
-		dec = decode_from_latents_guided(fit=fit, mode=cfg.mode, cfg=cfg.decoder)
+		dec = decode_from_latents_guided(fit=fit, cfg=cfg.decoder)
 
 		# 4) Export
 		export_guided_outputs(out_dir=run_paths.run_dir, subject=subj, cfg=cfg, fit=fit, dec=dec)
@@ -1233,15 +1206,31 @@ def _stratified_kfold_indices(y: np.ndarray, n_splits: int, rng: np.random.Gener
 		raise ValueError("n_splits must be >=2")
 	idx0 = np.flatnonzero(y == 0)
 	idx1 = np.flatnonzero(y == 1)
-	if int(idx0.size) < n_splits or int(idx1.size) < n_splits:
+	n0 = int(idx0.size)
+	n1 = int(idx1.size)
+	if n0 < 2 or n1 < 2:
+		raise ValueError("Need >=2 samples per class")
+
+	# Adaptive splits: never request more folds than the smallest class, and
+	# ensure every train split has >=2 samples per class.
+	k = int(min(int(n_splits), int(min(n0, n1))))
+	if k < 2:
 		raise ValueError("Not enough samples per class for stratified K-fold")
+	while k >= 2:
+		max_te0 = int(math.ceil(float(n0) / float(k)))
+		max_te1 = int(math.ceil(float(n1) / float(k)))
+		if (n0 - max_te0) >= 2 and (n1 - max_te1) >= 2:
+			break
+		k -= 1
+	if k < 2:
+		raise ValueError("Not enough samples per class for stratified K-fold with train>=2/class")
 	rng.shuffle(idx0)
 	rng.shuffle(idx1)
-	folds0 = np.array_split(idx0, n_splits)
-	folds1 = np.array_split(idx1, n_splits)
+	folds0 = np.array_split(idx0, k)
+	folds1 = np.array_split(idx1, k)
 	folds = []
-	for k in range(n_splits):
-		te = np.concatenate([folds0[k], folds1[k]])
+	for kk in range(k):
+		te = np.concatenate([folds0[kk], folds1[kk]])
 		tr_mask = np.ones_like(y, dtype=bool)
 		tr_mask[te] = False
 		tr = np.flatnonzero(tr_mask)
@@ -1285,6 +1274,43 @@ def _predict_linear(X: np.ndarray, w: np.ndarray, b: float) -> np.ndarray:
 	return (s >= 0.0).astype(int)
 
 
+def _sanitize_reg_grid(grid: tuple[float, ...] | list[float] | np.ndarray) -> np.ndarray:
+	arr = np.asarray(grid, dtype=float).ravel()
+	arr = arr[np.isfinite(arr) & (arr > 0.0)]
+	if int(arr.size) < 1:
+		arr = np.asarray([1e-6], dtype=float)
+	return arr
+
+
+def _select_reg_by_cv(
+	X: np.ndarray,
+	y_sel: np.ndarray,
+	*,
+	reg_grid_sel: tuple[float, ...] | list[float] | np.ndarray,
+	n_splits_sel: int,
+	seed_sel: int,
+	prior: Literal["empirical", "equal"],
+) -> float:
+	X = np.asarray(X, dtype=float)
+	y_sel = np.asarray(y_sel, dtype=int).ravel()
+	regs = _sanitize_reg_grid(reg_grid_sel)
+	rng = np.random.default_rng(int(seed_sel))
+	folds_sel = _stratified_kfold_indices(y_sel, int(n_splits_sel), rng)
+	best_reg = float(regs[0])
+	best_score = -1.0
+	for rg in regs:
+		acc = []
+		for tr, te in folds_sel:
+			w, b = _fit_lda_binary(X[tr], y_sel[tr], reg=float(rg), prior=prior)
+			pred = _predict_linear(X[te], w, b)
+			acc.append(float(np.mean(pred == y_sel[te])))
+		sc = float(np.mean(acc)) if acc else float("nan")
+		if np.isfinite(sc) and (sc > best_score + 1e-12):
+			best_score = float(sc)
+			best_reg = float(rg)
+	return float(best_reg)
+
+
 def _choose_decoder_dims(*, order: np.ndarray, cfg: DecoderConfig, d_fit: int) -> tuple[int, int, int]:
 	if int(d_fit) < 3:
 		raise ValueError("Need d_fit>=3 for 3D plane visualization")
@@ -1315,8 +1341,9 @@ def _decode_press_window_search_variable(
 	start_step_bins: int,
 	len_step_bins: int,
 	n_splits: int,
+	n_splits_inner: int,
 	n_shuffles: int,
-	reg: float,
+	reg_grid: tuple[float, ...] | list[float] | np.ndarray,
 	seed: int,
 	n_jobs: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -1356,6 +1383,21 @@ def _decode_press_window_search_variable(
 	# Fixed folds for this evaluation.
 	rng_folds = np.random.default_rng(int(seed))
 	folds = _stratified_kfold_indices(y, int(n_splits), rng_folds)
+	reg_grid_arr = np.asarray(reg_grid, dtype=float).ravel()
+	reg_grid_arr = reg_grid_arr[np.isfinite(reg_grid_arr) & (reg_grid_arr > 0.0)]
+	if int(reg_grid_arr.size) < 1:
+		reg_grid_arr = np.asarray([1e-6], dtype=float)
+	n_splits_inner = int(max(2, int(n_splits_inner)))
+
+	# Precompute inner folds per outer fold (stable across windows within this eval).
+	inner_folds_by_outer: list[list[tuple[np.ndarray, np.ndarray]]] = []
+	for k_fold, (tr, _te) in enumerate(folds):
+		ytr = np.asarray(y[tr], dtype=int)
+		rng_inner = np.random.default_rng(int(seed) + 7919 * int(k_fold) + 17)
+		try:
+			inner_folds_by_outer.append(_stratified_kfold_indices(ytr, int(n_splits_inner), rng_inner))
+		except Exception:
+			inner_folds_by_outer.append([])
 
 	# Precompute window-mean features for all windows via cumulative sums.
 	d = np.array([int(dims[0]), int(dims[1]), int(dims[2])], dtype=int)
@@ -1370,24 +1412,44 @@ def _decode_press_window_search_variable(
 
 	def _score_one(i: int) -> tuple[int, float, float]:
 		Xw = np.asarray(Xw_all[:, int(i), :], dtype=float)
-		acc = []
-		for tr, te in folds:
-			w, b = _fit_lda_binary(Xw[tr], y[tr], reg=float(reg), prior="empirical")
+		# Nested CV: choose reg on each outer fold via inner CV on training split.
+		outer_regs: list[float] = []
+		acc_outer: list[float] = []
+		for k_fold, (tr, te) in enumerate(folds):
+			Xtr = np.asarray(Xw[tr], dtype=float)
+			ytr = np.asarray(y[tr], dtype=int)
+			best_reg = float(reg_grid_arr[0])
+			best_score = -1.0
+			inner_folds = inner_folds_by_outer[int(k_fold)]
+			if inner_folds:
+				for rg in reg_grid_arr:
+					acc_in = []
+					for tr2, te2 in inner_folds:
+						w2, b2 = _fit_lda_binary(Xtr[tr2], ytr[tr2], reg=float(rg), prior="empirical")
+						pred2 = _predict_linear(Xtr[te2], w2, b2)
+						acc_in.append(float(np.mean(pred2 == ytr[te2])))
+					sc = float(np.mean(acc_in)) if acc_in else float("nan")
+					if np.isfinite(sc) and (sc > best_score + 1e-12):
+						best_score = float(sc)
+						best_reg = float(rg)
+			outer_regs.append(float(best_reg))
+			w, b = _fit_lda_binary(Xw[tr], y[tr], reg=float(best_reg), prior="empirical")
 			pred = _predict_linear(Xw[te], w, b)
-			acc.append(float(np.mean(pred == y[te])))
-		A = float(np.mean(acc))
+			acc_outer.append(float(np.mean(pred == y[te])))
+		A = float(np.mean(acc_outer)) if acc_outer else float("nan")
 
+		# Shuffle baseline: shuffle training labels within each fold (keeps class counts per fold).
 		rng_w = np.random.default_rng(int(seed) + 1000003 * int(i))
 		acc_sh = []
 		for _ in range(int(max(1, n_shuffles))):
-			y_sh = rng_w.permutation(y)
 			acc_k = []
-			for tr, te in folds:
-				w, b = _fit_lda_binary(Xw[tr], y_sh[tr], reg=float(reg), prior="empirical")
+			for k_fold, (tr, te) in enumerate(folds):
+				ytr_sh = rng_w.permutation(y[tr])
+				w, b = _fit_lda_binary(Xw[tr], ytr_sh, reg=float(outer_regs[k_fold]), prior="empirical")
 				pred = _predict_linear(Xw[te], w, b)
-				acc_k.append(float(np.mean(pred == y_sh[te])))
-			acc_sh.append(float(np.mean(acc_k)))
-		A_sh = float(np.mean(acc_sh))
+				acc_k.append(float(np.mean(pred == y[te])))
+			acc_sh.append(float(np.mean(acc_k)) if acc_k else float("nan"))
+		A_sh = float(np.mean(acc_sh)) if acc_sh else float("nan")
 		return int(i), float(A), float(A_sh)
 
 	# Use all allocated cores by default (Slurm), but never more than W.
@@ -1438,8 +1500,9 @@ def _decode_press_from_latents(
 		start_step_bins=int(cfg.start_step_bins),
 		len_step_bins=int(cfg.len_step_bins),
 		n_splits=int(cfg.n_splits),
+		n_splits_inner=int(cfg.n_splits_inner),
 		n_shuffles=int(cfg.n_shuffles),
-		reg=float(cfg.reg),
+		reg_grid=tuple(float(x) for x in cfg.reg_grid),
 		seed=int(cfg.seed),
 	)
 
@@ -1482,7 +1545,15 @@ def _decode_press_from_latents(
 		best_t0, best_t1 = windows[int(best)] if windows else (0, int(T))
 		d = np.array([int(dims[0]), int(dims[1]), int(dims[2])], dtype=int)
 		Xw_best = np.mean(np.asarray(lat_mu[:, best_t0:best_t1, d], dtype=float), axis=1)
-		w, b = _fit_lda_binary(Xw_best, y, reg=float(cfg.reg), prior="equal")
+		reg_plane = _select_reg_by_cv(
+			Xw_best,
+			y,
+			reg_grid_sel=tuple(float(x) for x in cfg.reg_grid),
+			n_splits_sel=int(cfg.n_splits),
+			seed_sel=int(cfg.seed) + 4242,
+			prior="equal",
+		)
+		w, b = _fit_lda_binary(Xw_best, y, reg=float(reg_plane), prior="equal")
 
 		# Score fixed plane across all time bins.
 		A_fixed = np.zeros((T,), dtype=float)

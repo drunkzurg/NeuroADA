@@ -315,3 +315,6 @@ git add . && git commit -m "HPCwoods $(date '%m-%d %H:%M:%S')" && git push
 
 scancel <JOBID>
 to cancle job
+
+for env variable to push git:
+sbatch --export=AUTO_GIT_PUSH=1 ./magnolia-hpc/guidedBgpfa.sbatch
