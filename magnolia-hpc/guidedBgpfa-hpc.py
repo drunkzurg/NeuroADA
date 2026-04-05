@@ -371,6 +371,8 @@ def fit_bgpfa_guided(
 	cell_ids: np.ndarray | None,
 	cfg: BgpfaConfig,
 	dec_cfg: DecoderConfig,
+	enable_decoder_guidance: bool = True,
+	decoder_skip_reason: str | None = None,
 	log_path: Path | None = None,
 	log_prefix: str | None = None,
 	checkpoint_dir: Path | None = None,
@@ -387,8 +389,8 @@ def fit_bgpfa_guided(
 	if Y_trials.ndim != 3:
 		raise ValueError("Y_trials must be (n_trials, n_cells, T)")
 	n_trials, n_cells, T = (int(Y_trials.shape[0]), int(Y_trials.shape[1]), int(Y_trials.shape[2]))
-	if n_trials < 4:
-		raise ValueError("Need at least 4 trials for stratified decoding")
+	if n_trials < 2:
+		raise ValueError("Need at least 2 trials")
 	if int(t_sec.size) != int(T):
 		raise ValueError("t_sec must match Y_trials time dimension")
 
@@ -531,6 +533,9 @@ def fit_bgpfa_guided(
 		torch.save(payload, path)
 
 	def _stop_cb(mod_cb, i: int, loss_val) -> bool:
+		# When guidance is disabled, do not stop early.
+		if not bool(enable_decoder_guidance):
+			return False
 		nonlocal plateau_streak, decline_streak
 		nonlocal prev_eval_score, prev_eval_steps, prev_eval_state
 		nonlocal last_eval_score, last_eval_steps, last_eval_state
@@ -655,7 +660,7 @@ def fit_bgpfa_guided(
 		max_steps=int(max_steps),
 		n_mc=int(cfg.n_mc),
 		lrate=float(cfg.lrate),
-		callback=_stop_cb,
+		callback=(_stop_cb if bool(enable_decoder_guidance) else None),
 		print_every=np.nan,
 	)
 	_ = mgp.crossval.train_model(mod, data, train_ps)
@@ -671,7 +676,7 @@ def fit_bgpfa_guided(
 			export_state = _state_dict_cpu()
 			export_steps = int(max_steps)
 			export_score = None
-			export_reason = "fallback_current"
+			export_reason = "max_steps_no_decoder" if not bool(enable_decoder_guidance) else "fallback_current"
 		# export_state set; will be saved once after training
 
 	# Restore exported checkpoint and extract latents.
@@ -703,6 +708,8 @@ def fit_bgpfa_guided(
 		"guided_export_reason": str(export_reason) if export_reason is not None else None,
 		"guided_export_steps": int(export_steps) if export_steps is not None else None,
 		"guided_export_score": float(export_score) if export_score is not None else None,
+		"decoder_guidance_enabled": bool(enable_decoder_guidance),
+		"decoder_skip_reason": (str(decoder_skip_reason) if decoder_skip_reason is not None else None),
 		"checkpoint_export_path": str(ckpt_export_path) if ckpt_export_path is not None else None,
 		"dim_scales": dim_scales.astype(float),
 	}
@@ -745,7 +752,7 @@ def decode_from_latents_guided(*, fit: BgpfaFitResult, cfg: DecoderConfig) -> De
 	return _decode_press_from_latents(lat_mu=lat_mu, t_sec=t_sec, y=y, dims=dims, cfg=cfg)
 
 
-def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRunConfig, fit: BgpfaFitResult, dec: DecoderResult) -> None:
+def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRunConfig, fit: BgpfaFitResult, dec: DecoderResult | None) -> None:
 	"""Export NPZ + plots for one run."""
 	out_dir = Path(out_dir)
 	out_dir.mkdir(parents=True, exist_ok=True)
@@ -787,16 +794,17 @@ def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRun
 		export_steps=(int(fit.model_info.get("guided_export_steps")) if fit.model_info and fit.model_info.get("guided_export_steps") is not None else None),
 		export_reason=(str(fit.model_info.get("guided_export_reason")) if fit.model_info and fit.model_info.get("guided_export_reason") is not None else None),
 	)
-	_plot_window_decoder_curve(
-		dec=dec,
-		out_path=plot_dir / f"{out_stem}_decoder_window_search.png",
-		title=f"Window search | dims={list(dec.chosen_dims)} | score={dec.dec_score:.4f}",
-	)
-	_plot_fixed_plane_curve(
-		t_sec=np.asarray(fit.t_sec, dtype=float),
-		dec=dec,
-		out_path=plot_dir / f"{out_stem}_decoder_fixed_plane.png",
-	)
+	if dec is not None:
+		_plot_window_decoder_curve(
+			dec=dec,
+			out_path=plot_dir / f"{out_stem}_decoder_window_search.png",
+			title=f"Window search | dims={list(dec.chosen_dims)} | score={dec.dec_score:.4f}",
+		)
+		_plot_fixed_plane_curve(
+			t_sec=np.asarray(fit.t_sec, dtype=float),
+			dec=dec,
+			out_path=plot_dir / f"{out_stem}_decoder_fixed_plane.png",
+		)
 
 
 # ============================================================
@@ -894,6 +902,30 @@ def _resolve_input_path(p: str | Path, *, csv_root: Path | None) -> Path:
 	return (base_dir / pp).resolve()
 
 
+def _list_rat_ids_in_csv(csv_path: Path) -> list[int]:
+	"""List unique rat ids from a headerless CSV (reads only column 0)."""
+	csv_path = Path(csv_path)
+	df0 = pd.read_csv(csv_path, header=None, usecols=[0], names=["rat_id"], low_memory=False)
+	rats = sorted({int(x) for x in df0["rat_id"].astype(int).unique().tolist()})
+	return [int(r) for r in rats]
+
+
+def _decoder_cv_feasible(y: np.ndarray, cfg: DecoderConfig) -> tuple[bool, str | None]:
+	"""Return whether nested CV decoding can run (outer + inner)."""
+	y = np.asarray(y, dtype=int).ravel()
+	try:
+		folds = _stratified_kfold_indices(y, int(cfg.n_splits), np.random.default_rng(int(cfg.seed)))
+	except Exception as e:
+		return False, f"outer_cv: {type(e).__name__}: {e}"
+	for tr, _te in folds:
+		y_tr = np.asarray(y[tr], dtype=int)
+		try:
+			_ = _stratified_kfold_indices(y_tr, int(cfg.n_splits_inner), np.random.default_rng(int(cfg.seed) + 1))
+		except Exception as e:
+			return False, f"inner_cv: {type(e).__name__}: {e}"
+	return True, None
+
+
 def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 	parser = argparse.ArgumentParser(description="Decoder-guided bGPFA")
 	parser.add_argument("csv", nargs="*", help="Headerless neural CSV path(s)")
@@ -901,6 +933,12 @@ def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 	parser.add_argument("--runs-dir", default=None, help="Root directory for run outputs (default: magnolia-hpc/runs)")
 	parser.add_argument("--run-id", default=None, help="Run identifier (default: $SLURM_JOB_ID or timestamp)")
 	parser.add_argument("--rat-id", type=int, default=(int(DEFAULT_RAT_ID) if DEFAULT_RAT_ID is not None else None))
+	parser.add_argument(
+		"--rats-batch",
+		default="single",
+		choices=["single", "con", "str", "all"],
+		help="If not 'single', run all rats from matching CSV(s) sequentially in one job (ignores --rat-id)",
+	)
 	parser.add_argument("--tmin", type=_parse_optional_float, default=DEFAULT_TMIN_SEC)
 	parser.add_argument("--tmax", type=_parse_optional_float, default=DEFAULT_TMAX_SEC)
 	parser.add_argument("--trial-min", type=int, default=int(TRIAL_MIN))
@@ -918,12 +956,24 @@ def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 	if not csv_args:
 		raise ValueError("No CSV paths provided")
 
+	rats_batch = str(args.rats_batch).strip().lower()
 	subjects: list[SubjectSpec] = []
 	for p in csv_args:
 		pp = _resolve_input_path(p, csv_root=csv_root)
 		if not pp.exists():
 			raise FileNotFoundError(f"CSV not found: {pp}")
-		subjects.append(SubjectSpec(csv_path=pp, rat_id=(int(args.rat_id) if args.rat_id is not None else None)))
+		name = str(pp.name).lower()
+		if rats_batch == "con" and ("_con_" not in name and "control" not in name and "con" not in name):
+			continue
+		if rats_batch == "str" and ("_str_" not in name and "stress" not in name and "str" not in name):
+			continue
+		if rats_batch != "single":
+			for rid in _list_rat_ids_in_csv(pp):
+				subjects.append(SubjectSpec(csv_path=pp, rat_id=int(rid)))
+		else:
+			subjects.append(SubjectSpec(csv_path=pp, rat_id=(int(args.rat_id) if args.rat_id is not None else None)))
+	if not subjects:
+		raise ValueError(f"No subjects found (rats_batch={rats_batch!r})")
 
 	selection = TrialSelection(
 		trial_min=int(args.trial_min),
@@ -1038,6 +1088,13 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 			)
 
 		# 2) Fit bGPFA
+		dec_ok, dec_reason = _decoder_cv_feasible(np.asarray(press_mask, dtype=int), cfg.decoder)
+		enable_guidance = bool(dec_ok)
+		if not enable_guidance:
+			print(f"decoder skipped (sparse labels): {dec_reason}")
+			with open(logs_path, "a", encoding="utf-8") as f:
+				f.write(f"# decoder_skipped_reason={dec_reason}\n")
+
 		fit = fit_bgpfa_guided(
 			Y_trials=Y_trials,
 			t_sec=t_sec,
@@ -1049,14 +1106,20 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 			cell_ids=cell_ids,
 			cfg=cfg.bgpfa,
 			dec_cfg=cfg.decoder,
+			enable_decoder_guidance=bool(enable_guidance),
+			decoder_skip_reason=(str(dec_reason) if (not enable_guidance and dec_reason is not None) else None),
 			log_path=logs_path,
 			log_prefix=str(out_stem),
 			checkpoint_dir=run_paths.checkpoints_dir,
 			checkpoint_stem=str(out_stem),
 		)
 
-		# 3) Decode
-		dec = decode_from_latents_guided(fit=fit, cfg=cfg.decoder)
+		# 3) Decode (optional)
+		dec: DecoderResult | None
+		if enable_guidance:
+			dec = decode_from_latents_guided(fit=fit, cfg=cfg.decoder)
+		else:
+			dec = None
 
 		# 4) Export
 		export_guided_outputs(out_dir=run_paths.run_dir, subject=subj, cfg=cfg, fit=fit, dec=dec)

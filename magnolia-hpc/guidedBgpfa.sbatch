@@ -44,9 +44,31 @@ export OPENBLAS_NUM_THREADS="1"
 export NUMEXPR_NUM_THREADS="1"
 export NCCL_DEBUG=INFO
 
-python magnolia-hpc/guidedBgpfa-hpc.py \
-  --run-id "$SLURM_JOB_ID" \
-  --runs-dir "$REPO_DIR/magnolia-hpc/runs-seen"
+if [ "$#" -ge 1 ]; then
+  MODE="$1"
+  RATS_BATCH="all"
+  if [ "$MODE" = "rats-con" ]; then
+    RATS_BATCH="con"
+  elif [ "$MODE" = "rats-str" ]; then
+    RATS_BATCH="str"
+  elif [ "$MODE" = "rats-all" ]; then
+    RATS_BATCH="all"
+  else
+    echo "Unknown mode: $MODE (expected: rats-con|rats-str|rats-all)" >&2
+    exit 2
+  fi
+
+  python magnolia-hpc/guidedBgpfa-hpc.py \
+    PFC_con_6.csv PFC_str_6.csv \
+    --rats-batch "$RATS_BATCH" \
+    --run-id "$SLURM_JOB_ID" \
+    --runs-dir "$REPO_DIR/magnolia-hpc/runs-seen"
+else
+  # Backward compatible default: run one subject using guidedBgpfa-hpc.py defaults.
+  python magnolia-hpc/guidedBgpfa-hpc.py \
+    --run-id "$SLURM_JOB_ID" \
+    --runs-dir "$REPO_DIR/magnolia-hpc/runs-seen"
+fi
 
 if [ "${AUTO_GIT_PUSH:-0}" = "1" ]; then
   if [ -n "$(git status --porcelain)" ]; then
