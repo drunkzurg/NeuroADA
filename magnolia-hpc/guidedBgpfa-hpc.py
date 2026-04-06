@@ -56,7 +56,7 @@ TRIAL_MAX: int = 150
 DS_TRIAL_TYPE: Literal["plus", "minus", "both"] = "plus"
 
 # Optional time window (seconds; applied after tensor building)
-DEFAULT_TMIN_SEC: float | None = -1
+DEFAULT_TMIN_SEC: float | None = 0.5
 DEFAULT_TMAX_SEC: float | None = 3.5
 
 # Output directory (relative to this script). All run artifacts are written here.
@@ -87,7 +87,7 @@ class BgpfaConfig:
 	d_fit: int = 5
 	ell0_bins: float = 4.0
 	rho: float = 2.0
-	max_steps: int = 25000
+	max_steps: int = 15000
 	n_mc: int = 50
 	lrate: float = 3e-3
 	ard: bool = True
