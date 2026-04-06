@@ -87,7 +87,7 @@ class BgpfaConfig:
 	d_fit: int = 5
 	ell0_bins: float = 4.0
 	rho: float = 2.0
-	max_steps: int = 15000
+	max_steps: int = 11000
 	n_mc: int = 50
 	lrate: float = 3e-3
 	ard: bool = True
@@ -111,6 +111,12 @@ class BgpfaConfig:
 	patience_evals: int = 20
 	decline_patience: int = 15
 
+	# Decoder guidance can be extremely expensive when using the full decoder
+	# settings (nested CV per time bin + shuffles). By default, guidance uses a
+	# capped "fast" decoder config, while final decoding uses the full decoder.
+	# Set this True to unify guidance+final decoder settings.
+	guidance_use_full_decoder: bool = False
+	# python guidedBgpfa-hpc.py PFC_con_6.csv --rat-id 1 --guidance-full-decoder
 
 # ============================================================
 # Decoder hyperparameters
@@ -498,19 +504,22 @@ def fit_bgpfa_guided(
 
 	# Use a cheaper decoder during training guidance to keep runtime reasonable.
 	# Final decode (after export checkpoint) uses the full dec_cfg.
-	guidance_dec_cfg = DecoderConfig(
-		min_window_bins=int(dec_cfg.min_window_bins),
-		max_window_bins=int(dec_cfg.max_window_bins),
-		start_step_bins=int(dec_cfg.start_step_bins),
-		len_step_bins=int(dec_cfg.len_step_bins),
-		n_splits=int(min(3, int(dec_cfg.n_splits))),
-		n_splits_inner=int(min(3, int(dec_cfg.n_splits_inner))),
-		n_shuffles=int(min(10, int(dec_cfg.n_shuffles))),
-		reg_grid=tuple(float(x) for x in dec_cfg.reg_grid),
-		seed=int(dec_cfg.seed),
-		dims_mode=dec_cfg.dims_mode,
-		dims_manual=dec_cfg.dims_manual,
-	)
+	if bool(cfg.guidance_use_full_decoder):
+		guidance_dec_cfg = dec_cfg
+	else:
+		guidance_dec_cfg = DecoderConfig(
+			min_window_bins=int(dec_cfg.min_window_bins),
+			max_window_bins=int(dec_cfg.max_window_bins),
+			start_step_bins=int(dec_cfg.start_step_bins),
+			len_step_bins=int(dec_cfg.len_step_bins),
+			n_splits=int(min(3, int(dec_cfg.n_splits))),
+			n_splits_inner=int(min(3, int(dec_cfg.n_splits_inner))),
+			n_shuffles=int(min(10, int(dec_cfg.n_shuffles))),
+			reg_grid=tuple(float(x) for x in dec_cfg.reg_grid),
+			seed=int(dec_cfg.seed),
+			dims_mode=dec_cfg.dims_mode,
+			dims_manual=dec_cfg.dims_manual,
+		)
 
 	def _state_dict_cpu() -> dict[str, object]:
 		return {k: v.detach().cpu().clone() for (k, v) in mod.state_dict().items()}
@@ -953,6 +962,11 @@ def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 	parser.add_argument("--trial-min", type=int, default=int(TRIAL_MIN))
 	parser.add_argument("--trial-max", type=int, default=int(TRIAL_MAX))
 	parser.add_argument("--ds-trial-type", default=str(DS_TRIAL_TYPE), choices=["plus", "minus", "both"])
+	parser.add_argument(
+		"--guidance-full-decoder",
+		action="store_true",
+		help="Use full decoder settings during training guidance (slower; default uses capped fast guidance)",
+	)
 	parser.add_argument("--max-steps", type=int, default=int(BgpfaConfig().max_steps))
 	parser.add_argument("--steps-per-eval", type=int, default=int(BgpfaConfig().steps_per_eval))
 	args = parser.parse_args(argv)
@@ -994,7 +1008,11 @@ def _build_config_from_cli(argv: list[str] | None = None) -> GuidedRunConfig:
 
 	return GuidedRunConfig(
 		selection=selection,
-		bgpfa=BgpfaConfig(max_steps=int(args.max_steps), steps_per_eval=int(args.steps_per_eval)),
+		bgpfa=BgpfaConfig(
+			max_steps=int(args.max_steps),
+			steps_per_eval=int(args.steps_per_eval),
+			guidance_use_full_decoder=bool(args.guidance_full_decoder),
+		),
 		decoder=DecoderConfig(),
 		subjects=subjects,
 		runs_dir=(str(args.runs_dir) if args.runs_dir is not None else None),
