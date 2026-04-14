@@ -9,10 +9,9 @@ Checkpoint/export semantics
 ---------------------------
 This script does NOT checkpoint by "best decoder score".
 
-It exports exactly one checkpoint per run, chosen by the stop condition:
-- Plateau stop: export the last model at plateau end
-- Dip stop: export the model right before the dip starts (first decreasing eval)
-- Otherwise: export the last eval at max_steps
+It exports exactly one checkpoint per run: the final model state at `max_steps`.
+Decoder evaluation during training (if enabled) is used only for logging/monitoring
+and does not affect training length.
 
 Example: python magnolia-hpc/guidedBgpfa-hpc.py PFC_con_6.csv --rat-id 1 --tmin 0.5 --tmax 3.5
 """
@@ -20,6 +19,7 @@ Example: python magnolia-hpc/guidedBgpfa-hpc.py PFC_con_6.csv --rat-id 1 --tmin 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import os
@@ -98,18 +98,9 @@ class BgpfaConfig:
 	sigma_scale: float = 1.0
 	sigma_agg: Literal["rms", "mean"] = "rms"
 
-	# Decoder-guided training (minimal early stop)
+	# Decoder-guided training (eval-only; no early stopping)
 	# We evaluate the decoder every `steps_per_eval` training iterations.
-	# Export/stopping rules:
-	# - plateau: export the last model at plateau end
-	# - dip: export the model right BEFORE the dip starts (first decreasing eval)
 	steps_per_eval: int = 40
-	# Plateau rule is based on consecutive *small improvements* between evals.
-	plateau_rel: float = 0.01
-	# Only consider plateau-based early stopping once scores are meaningfully above 0.
-	plateau_min_score: float = 0.05
-	patience_evals: int = 20
-	decline_patience: int = 15
 
 	# Decoder guidance can be extremely expensive when using the full decoder
 	# settings (nested CV per time bin + shuffles). By default, guidance uses a
@@ -125,30 +116,37 @@ class BgpfaConfig:
 
 @dataclass(frozen=True)
 class DecoderConfig:
-	# Windowed decoding (variable window; BOTH edges can move)
-	# We search windows (t0,t1) where:
-	# - (t1 - t0) in [min_window_bins, max_window_bins]
-	# - successive t0 are spaced by start_step_bins
-	# - optionally subsample window lengths via len_step_bins
+	"""Decoder/eval settings for trajectory-property channels.
+
+	During training (callback), we evaluate each property using a *fixed post window*
+	(`t_sec >= post_tmin_sec`) to keep the callback cheap.
+
+	After training (final export), we additionally compute sliding-window decoding
+	curves for multiple window lengths.
+	"""
+
+	# Which trajectory-property channels to compute/decode.
+	properties: tuple[str, ...] = ("distance", "speed", "accel", "curvature", "turn_angle", "flatness")
+
+	# Channel construction settings.
+	baseline_tmax_sec: float = 0.0
+	post_tmin_sec: float = 0.0
+	flatness_win_bins: int = 9
+	eps: float = 1e-8
+
+	# Sliding-window decoding settings (final export only).
 	min_window_bins: int = 3
 	max_window_bins: int = 10
 	start_step_bins: int = 1
 	len_step_bins: int = 1
+	win_agg: Literal["mean", "max"] = "mean"
 
-	# CV + shuffle baseline
+	# CV + classifier settings.
 	n_splits: int = 5
-	# Inner CV (for selecting LDA regularization on each outer fold)
-	n_splits_inner: int = 3
-	n_shuffles: int = 50
-	# Window decoding uses nested CV over this grid.
-	reg_grid: tuple[float, ...] = (1e-6, 1e-4, 1e-2, 1.0, 10.0)
+	lda_reg: float = 1e-3
 	seed: int = 0
-
-	# Feature selection
-	# "ard_top3" => use ARD order from bGPFA export (preferred)
-	# "manual"   => use dims_manual
-	dims_mode: Literal["ard_top3", "manual"] = "ard_top3"
-	dims_manual: tuple[int, int, int] = (0, 1, 2)
+	# Best-effort CPU parallelism (used for per-property eval/curves).
+	n_jobs: int | None = None
 
 
 @dataclass(frozen=True)
@@ -199,34 +197,6 @@ class BgpfaFitResult:
 	sigma_within_behavior: bool
 	sigma_mode: str
 	model_info: dict[str, object]
-
-
-@dataclass(frozen=True)
-class DecoderResult:
-	"""Decoder outputs."""
-	win_t0: np.ndarray
-	win_t1: np.ndarray
-	win_tc: np.ndarray
-	win_len_bins: np.ndarray
-	deltaA_win: np.ndarray
-	chosen_window: tuple[float, float]
-	chosen_window_len_bins: int
-	chosen_dims: tuple[int, int, int]
-	A_fixed: np.ndarray
-	A_shuf_fixed: np.ndarray
-	deltaA_fixed: np.ndarray
-	dec_score: float
-
-
-@dataclass(frozen=True)
-class GuidedHistory:
-	eval_idx: np.ndarray
-	steps: np.ndarray
-	dataset_passes: np.ndarray
-	dec_score: np.ndarray
-	chosen_t0: np.ndarray
-	chosen_t1: np.ndarray
-	chosen_len_bins: np.ndarray
 
 
 # ============================================================
@@ -475,32 +445,14 @@ def fit_bgpfa_guided(
 		checkpoint_dir.mkdir(parents=True, exist_ok=True)
 		ckpt_export_path = checkpoint_dir / f"{checkpoint_stem}_ckpt_export.pt"
 
-	plateau_streak = 0
-	decline_streak = 0
-	prev_eval_score: float | None = None
-	prev_eval_steps: int | None = None
-	prev_eval_state: dict[str, object] | None = None
-
 	last_eval_score: float | None = None
 	last_eval_steps: int | None = None
 	last_eval_state: dict[str, object] | None = None
 
-	pre_dip_score: float | None = None
-	pre_dip_steps: int | None = None
-	pre_dip_state: dict[str, object] | None = None
-
-	export_score: float | None = None
-	export_steps: int | None = None
-	export_state: dict[str, object] | None = None
-	export_reason: str | None = None
-
 	steps_hist: list[int] = []
 	eval_idx_hist: list[int] = []
-	passes_hist: list[float] = []
-	score_hist: list[float] = []
-	chosen_t0_hist: list[float] = []
-	chosen_t1_hist: list[float] = []
-	chosen_len_hist: list[int] = []
+	prop_names = list(dec_cfg.properties)
+	prop_auc_hist: dict[str, list[float]] = {str(p): [] for p in prop_names}
 
 	# Use a cheaper decoder during training guidance to keep runtime reasonable.
 	# Final decode (after export checkpoint) uses the full dec_cfg.
@@ -508,17 +460,20 @@ def fit_bgpfa_guided(
 		guidance_dec_cfg = dec_cfg
 	else:
 		guidance_dec_cfg = DecoderConfig(
+			properties=tuple(str(p) for p in dec_cfg.properties),
+			baseline_tmax_sec=float(dec_cfg.baseline_tmax_sec),
+			post_tmin_sec=float(dec_cfg.post_tmin_sec),
+			flatness_win_bins=int(dec_cfg.flatness_win_bins),
+			eps=float(dec_cfg.eps),
 			min_window_bins=int(dec_cfg.min_window_bins),
 			max_window_bins=int(dec_cfg.max_window_bins),
-			start_step_bins=int(dec_cfg.start_step_bins),
-			len_step_bins=int(dec_cfg.len_step_bins),
+			start_step_bins=int(max(2, int(dec_cfg.start_step_bins) * 3)),
+			len_step_bins=int(max(2, int(dec_cfg.len_step_bins) * 2)),
+			win_agg=str(dec_cfg.win_agg),
 			n_splits=int(min(3, int(dec_cfg.n_splits))),
-			n_splits_inner=int(min(3, int(dec_cfg.n_splits_inner))),
-			n_shuffles=int(min(10, int(dec_cfg.n_shuffles))),
-			reg_grid=tuple(float(x) for x in dec_cfg.reg_grid),
+			lda_reg=float(dec_cfg.lda_reg),
 			seed=int(dec_cfg.seed),
-			dims_mode=dec_cfg.dims_mode,
-			dims_manual=dec_cfg.dims_manual,
+			n_jobs=int(dec_cfg.n_jobs) if dec_cfg.n_jobs is not None else None,
 		)
 
 	def _state_dict_cpu() -> dict[str, object]:
@@ -549,15 +504,15 @@ def fit_bgpfa_guided(
 		path.parent.mkdir(parents=True, exist_ok=True)
 		torch.save(payload, path)
 
-	def _stop_cb(mod_cb, i: int, loss_val) -> bool:
-		# When guidance is disabled, do not stop early.
+	def _eval_cb(mod_cb, i: int, loss_val) -> bool:
+		"""Periodic decoder evaluation callback.
+
+		This callback never stops training; it only records decoder scores/windows
+		for monitoring.
+		"""
 		if not bool(enable_decoder_guidance):
 			return False
-		nonlocal plateau_streak, decline_streak
-		nonlocal prev_eval_score, prev_eval_steps, prev_eval_state
 		nonlocal last_eval_score, last_eval_steps, last_eval_state
-		nonlocal pre_dip_score, pre_dip_steps, pre_dip_state
-		nonlocal export_score, export_steps, export_state, export_reason
 		step = int(i) + 1
 		# Only evaluate decoder at the configured cadence OR on the final step.
 		if (step % int(steps_per_eval) != 0) and (step != int(max_steps)):
@@ -567,21 +522,56 @@ def fit_bgpfa_guided(
 		lat_mu = mod.lat_dist.lat_mu.detach().cpu().numpy().astype(float)  # (n_trials,T,d)
 		dim_scales = mod.obs.dim_scale.detach().cpu().numpy().flatten().astype(float)
 		order = np.argsort(-dim_scales)
-		dims = _choose_decoder_dims(order=order, cfg=dec_cfg, d_fit=int(d_fit_eff))
+		dims = _choose_top3_dims(order=np.asarray(order, dtype=int), d_fit=int(d_fit_eff))
 
-		# Full window enumeration every eval (controlled only by steps_per_eval).
-		dec_tmp = _decode_press_from_latents(
+		# Compute trajectory-property channels (n_trials,T) and decode each property
+		# over a fixed post window for a cheap monitoring signal.
+		y = np.asarray(press_mask, dtype=int).ravel()
+		channels = _compute_property_channels_from_latents(
 			lat_mu=lat_mu,
 			t_sec=np.asarray(t_sec, dtype=float),
-			y=np.asarray(press_mask, dtype=int),
 			dims=dims,
 			cfg=guidance_dec_cfg,
-			compute_fixed_plane=False,
 		)
-		score = float(dec_tmp.dec_score)
-		chosen_t0 = float(dec_tmp.chosen_window[0])
-		chosen_t1 = float(dec_tmp.chosen_window[1])
-		chosen_len = int(dec_tmp.chosen_window_len_bins)
+		post_mask = _post_mask_from_t(np.asarray(t_sec, dtype=float), post_tmin_sec=float(guidance_dec_cfg.post_tmin_sec))
+
+		# Parallelize across properties when beneficial.
+		max_workers = _resolve_n_jobs(guidance_dec_cfg.n_jobs, default_cap=len(prop_names))
+		if max_workers > 1 and len(prop_names) > 1:
+			with ThreadPoolExecutor(max_workers=max_workers) as ex:
+				futs = {
+					ex.submit(
+						_decode_post_auc_1d,
+						channels[str(p)],
+						y,
+						post_mask,
+						str(guidance_dec_cfg.win_agg),
+						int(guidance_dec_cfg.n_splits),
+						int(guidance_dec_cfg.seed),
+						float(guidance_dec_cfg.lda_reg),
+					): str(p)
+					for p in prop_names
+					if str(p) in channels
+				}
+				prop_auc_now = {name: float(f.result()) for (f, name) in futs.items()}
+		else:
+			prop_auc_now = {
+				str(p): float(
+					_decode_post_auc_1d(
+						channels[str(p)],
+						y,
+						post_mask,
+						str(guidance_dec_cfg.win_agg),
+						int(guidance_dec_cfg.n_splits),
+						int(guidance_dec_cfg.seed),
+						float(guidance_dec_cfg.lda_reg),
+					)
+				)
+				for p in prop_names
+				if str(p) in channels
+			}
+
+		score = float(np.nanmean([prop_auc_now.get(str(p), np.nan) for p in prop_names]))
 
 		state_now = _state_dict_cpu()
 		last_eval_state = dict(state_now)
@@ -592,109 +582,40 @@ def fit_bgpfa_guided(
 		eval_idx = int(len(eval_idx_hist) + 1)
 		eval_idx_hist.append(int(eval_idx))
 		steps_hist.append(int(step))
-		passes_hist.append(float(step))
-		score_hist.append(float(score))
-		chosen_t0_hist.append(float(chosen_t0))
-		chosen_t1_hist.append(float(chosen_t1))
-		chosen_len_hist.append(int(chosen_len))
+		for p in prop_names:
+			prop_auc_hist[str(p)].append(float(prop_auc_now.get(str(p), np.nan)))
 
-		# Plateau + dip logic uses successive eval-to-eval changes.
-		if prev_eval_score is not None and prev_eval_steps is not None and prev_eval_state is not None:
-			# Dip tracking.
-			if float(score) < float(prev_eval_score):
-				decline_streak = int(decline_streak + 1)
-				plateau_streak = 0
-				if int(decline_streak) == 1:
-					pre_dip_state = dict(prev_eval_state)
-					pre_dip_steps = int(prev_eval_steps)
-					pre_dip_score = float(prev_eval_score)
-			else:
-				decline_streak = 0
-				pre_dip_state = None
-				pre_dip_steps = None
-				pre_dip_score = None
-
-			# Plateau tracking (non-decreasing, small improvement).
-			if (
-				float(score) >= float(prev_eval_score)
-				and float(score) >= float(cfg.plateau_min_score)
-				and float(prev_eval_score) >= float(cfg.plateau_min_score)
-			):
-				den = float(max(1e-6, abs(float(prev_eval_score))))
-				rel_improve = float(score - prev_eval_score) / den
-				if float(rel_improve) < float(cfg.plateau_rel):
-					plateau_streak = int(plateau_streak + 1)
-				else:
-					plateau_streak = 0
-			else:
-				plateau_streak = 0
-
-		# Log AFTER updating plateau/decline so columns reflect current state.
-		_log_line(
-			"\t".join(
-				[
-					str(log_prefix),
-					str(int(eval_idx)),
-					str(int(step)),
-					f"{float(score):.6g}",
-					str(int(plateau_streak)),
-					str(int(decline_streak)),
-					f"({float(chosen_t0):.3f},{float(chosen_t1):.3f})",
-					str(int(chosen_len)),
-					f"{int(dims[0])},{int(dims[1])},{int(dims[2])}",
-				]
+		# Log one row per property.
+		for p in prop_names:
+			auc_p = float(prop_auc_now.get(str(p), np.nan))
+			_log_line(
+				"\t".join(
+					[
+						str(log_prefix),
+						str(int(eval_idx)),
+						str(int(step)),
+						str(p),
+						f"{float(auc_p):.6g}",
+						f"{int(dims[0])},{int(dims[1])},{int(dims[2])}",
+					]
+				)
 			)
-		)
-
-		# Update previous eval snapshot for next comparison.
-		prev_eval_score = float(score)
-		prev_eval_steps = int(step)
-		prev_eval_state = dict(last_eval_state)
-
-		# Stopping rules.
-		if int(plateau_streak) >= int(cfg.patience_evals):
-			export_state = dict(last_eval_state)
-			export_steps = int(step)
-			export_score = float(score)
-			export_reason = "plateau_end"
-			return True
-		if int(decline_streak) >= int(cfg.decline_patience):
-			if pre_dip_state is not None and pre_dip_steps is not None:
-				export_state = dict(pre_dip_state)
-				export_steps = int(pre_dip_steps)
-				export_score = float(pre_dip_score) if pre_dip_score is not None else None
-				export_reason = "pre_dip"
-			else:
-				export_state = dict(last_eval_state)
-				export_steps = int(step)
-				export_score = float(score)
-				export_reason = "dip_fallback_last"
-			return True
-
 		return False
 
 	train_ps = mgp.crossval.training_params(
 		max_steps=int(max_steps),
 		n_mc=int(cfg.n_mc),
 		lrate=float(cfg.lrate),
-		callback=(_stop_cb if bool(enable_decoder_guidance) else None),
+		callback=(_eval_cb if bool(enable_decoder_guidance) else None),
 		print_every=np.nan,
 	)
 	_ = mgp.crossval.train_model(mod, data, train_ps)
 
-	# If nothing explicitly exported (e.g. no plateau/dip stop), export the last eval state.
-	if export_state is None:
-		if last_eval_state is not None and last_eval_steps is not None:
-			export_state = dict(last_eval_state)
-			export_steps = int(last_eval_steps)
-			export_score = float(last_eval_score) if last_eval_score is not None else None
-			export_reason = "max_steps_last" if int(last_eval_steps) >= int(max_steps) else "last_eval"
-		else:
-			export_state = _state_dict_cpu()
-			export_steps = int(max_steps)
-			export_score = None
-			export_reason = "max_steps_no_decoder" if not bool(enable_decoder_guidance) else "fallback_current"
-		# export_state set; will be saved once after training
+	# Export always reflects the final model state at max_steps.
+	export_state = _state_dict_cpu()
+	export_steps = int(max_steps)
+	export_score = float(last_eval_score) if (last_eval_steps is not None and int(last_eval_steps) == int(max_steps) and last_eval_score is not None) else None
+	export_reason = "max_steps"
 
 	# Restore exported checkpoint and extract latents.
 	if export_state is None or export_steps is None:
@@ -719,10 +640,8 @@ def fit_bgpfa_guided(
 		"ard": bool(cfg.ard),
 		"learn_sigma": bool(cfg.learn_sigma),
 		"sigma_scale": float(cfg.sigma_scale),
-		"steps_total": int(last_eval_steps) if last_eval_steps is not None else int(max_steps),
+		"steps_total": int(max_steps),
 		"guided_steps_per_eval": int(steps_per_eval),
-		"guided_plateau_rel": float(cfg.plateau_rel),
-		"guided_plateau_min_score": float(cfg.plateau_min_score),
 		"guided_export_reason": str(export_reason) if export_reason is not None else None,
 		"guided_export_steps": int(export_steps) if export_steps is not None else None,
 		"guided_export_score": float(export_score) if export_score is not None else None,
@@ -735,11 +654,9 @@ def fit_bgpfa_guided(
 	# Save history into model_info for export.
 	model_info["guided_history_eval_idx"] = np.asarray(eval_idx_hist, dtype=int)
 	model_info["guided_history_steps"] = np.asarray(steps_hist, dtype=int)
-	model_info["guided_history_dataset_passes"] = np.asarray(passes_hist, dtype=float)
-	model_info["guided_history_dec_score"] = np.asarray(score_hist, dtype=float)
-	model_info["guided_history_chosen_t0"] = np.asarray(chosen_t0_hist, dtype=float)
-	model_info["guided_history_chosen_t1"] = np.asarray(chosen_t1_hist, dtype=float)
-	model_info["guided_history_chosen_len_bins"] = np.asarray(chosen_len_hist, dtype=int)
+	model_info["guided_properties"] = np.asarray([str(p) for p in prop_names], dtype=str)
+	for p in prop_names:
+		model_info[f"guided_history_{str(p)}_auc"] = np.asarray(prop_auc_hist.get(str(p), []), dtype=float)
 
 	return BgpfaFitResult(
 		lat_mu=lat_mu_best,
@@ -759,18 +676,7 @@ def fit_bgpfa_guided(
 	)
 
 
-
-def decode_from_latents_guided(*, fit: BgpfaFitResult, cfg: DecoderConfig) -> DecoderResult:
-	"""Decode press vs non-press from inferred latents."""
-	lat_mu = np.asarray(fit.lat_mu, dtype=float)
-	t_sec = np.asarray(fit.t_sec, dtype=float)
-	y = np.asarray(fit.press_mask, dtype=int)
-
-	dims = _choose_decoder_dims(order=np.asarray(fit.order, dtype=int), cfg=cfg, d_fit=int(lat_mu.shape[-1]))
-	return _decode_press_from_latents(lat_mu=lat_mu, t_sec=t_sec, y=y, dims=dims, cfg=cfg)
-
-
-def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRunConfig, fit: BgpfaFitResult, dec: DecoderResult | None) -> None:
+def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRunConfig, fit: BgpfaFitResult) -> None:
 	"""Export NPZ + plots for one run."""
 	out_dir = Path(out_dir)
 	out_dir.mkdir(parents=True, exist_ok=True)
@@ -804,25 +710,92 @@ def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRun
 	np.savez_compressed(npz_path, **payload)
 	print("saved:", npz_path)
 
-	# 2) Plots.
-	plot_dir = out_dir
-	_plot_training_progress(
-		hist=_history_from_model_info(fit.model_info),
-		out_path=plot_dir / f"{out_stem}_training_progress.png",
-		export_steps=(int(fit.model_info.get("guided_export_steps")) if fit.model_info and fit.model_info.get("guided_export_steps") is not None else None),
-		export_reason=(str(fit.model_info.get("guided_export_reason")) if fit.model_info and fit.model_info.get("guided_export_reason") is not None else None),
+	# 2) latentDL-style artifacts (property channels + decoding + plots)
+	latentdl_root = _ensure_dir(Path(out_dir) / "latentDL" / str(out_stem))
+	train_dir = _ensure_dir(latentdl_root / "training")
+	final_dir = _ensure_dir(latentdl_root / "final")
+	final_mean_dir = _ensure_dir(final_dir / "mean_curves")
+	final_win_dir = _ensure_dir(final_dir / "window_curves")
+
+	# 2a) Training curves (per property): decoding AUC over steps.
+	model_info = fit.model_info or {}
+	props = _guided_properties_from_model_info(model_info)
+	if not props:
+		props = [str(p) for p in cfg.decoder.properties]
+	steps = np.asarray(model_info.get("guided_history_steps", []), dtype=int)
+	for p in props:
+		auc_hist = np.asarray(model_info.get(f"guided_history_{str(p)}_auc", []), dtype=float)
+		_plot_property_training_curve(
+			steps=steps,
+			auc=auc_hist,
+			out_path=train_dir / f"{out_stem}__train_auc__{str(p)}.png",
+			title=f"Train monitor AUC | {p} | {out_stem}",
+		)
+
+	# 2b) Final model: compute per-trial time-series property channels.
+	dims_final = _choose_top3_dims(order=np.asarray(fit.order, dtype=int), d_fit=int(fit.lat_mu.shape[-1]))
+	channels_final = _compute_property_channels_from_latents(
+		lat_mu=np.asarray(fit.lat_mu, dtype=float),
+		t_sec=np.asarray(fit.t_sec, dtype=float),
+		dims=dims_final,
+		cfg=cfg.decoder,
 	)
-	if dec is not None:
-		_plot_window_decoder_curve(
-			dec=dec,
-			out_path=plot_dir / f"{out_stem}_decoder_window_search.png",
-			title=f"Window search | dims={list(dec.chosen_dims)} | score={dec.dec_score:.4f}",
-		)
-		_plot_fixed_plane_curve(
+	y = np.asarray(fit.press_mask, dtype=bool).astype(int).ravel()
+
+	# 2c) Final mean±SEM curves per property.
+	for p in props:
+		if str(p) not in channels_final:
+			continue
+		_plot_property_mean_curve(
 			t_sec=np.asarray(fit.t_sec, dtype=float),
-			dec=dec,
-			out_path=plot_dir / f"{out_stem}_decoder_fixed_plane.png",
+			x=channels_final[str(p)],
+			y=y,
+			out_path=final_mean_dir / f"{out_stem}__mean_sem__{str(p)}.png",
+			title=f"Final mean±SEM | {p} | {out_stem}",
 		)
+
+	# 2d) Final sliding-window decoding curves (multiple window lengths per property).
+	lengths = list(range(int(cfg.decoder.min_window_bins), int(cfg.decoder.max_window_bins) + 1, int(max(1, cfg.decoder.len_step_bins))))
+	lengths = [int(L) for L in lengths if int(L) >= 3]
+	post_mask = _post_mask_from_t(np.asarray(fit.t_sec, dtype=float), post_tmin_sec=float(cfg.decoder.post_tmin_sec))
+	max_workers = _resolve_n_jobs(cfg.decoder.n_jobs, default_cap=(len(props) * max(1, len(lengths))))
+
+	def _job(prop: str, win_len: int):
+		curve = _decode_sliding_window_curve_1d(
+			x=channels_final[prop],
+			y=y,
+			t_sec=np.asarray(fit.t_sec, dtype=float),
+			win_len_bins=int(win_len),
+			step_bins=int(cfg.decoder.start_step_bins),
+			agg=str(cfg.decoder.win_agg),
+			n_splits=int(cfg.decoder.n_splits),
+			seed=int(cfg.decoder.seed),
+			lda_reg=float(cfg.decoder.lda_reg),
+			valid_mask=np.asarray(post_mask, dtype=bool),
+		)
+		csv_path = final_win_dir / f"{out_stem}__win_curve__{prop}__L{int(win_len)}.csv"
+		png_path = final_win_dir / f"{out_stem}__win_curve__{prop}__L{int(win_len)}.png"
+		_write_window_curve_csv(csv_path, curve)
+		_plot_window_curve(
+			curve=curve,
+			out_path=png_path,
+			title=f"Final sliding window AUC | {prop} | L={int(win_len)} bins | {out_stem}",
+		)
+		return True
+
+	jobs: list[tuple[str, int]] = []
+	for p in props:
+		if str(p) not in channels_final:
+			continue
+		for L in lengths:
+			jobs.append((str(p), int(L)))
+
+	if max_workers > 1 and len(jobs) > 1:
+		with ThreadPoolExecutor(max_workers=max_workers) as ex:
+			_ = list(ex.map(lambda x: _job(x[0], x[1]), jobs))
+	else:
+		for (p, L) in jobs:
+			_job(str(p), int(L))
 
 
 # ============================================================
@@ -929,18 +902,12 @@ def _list_rat_ids_in_csv(csv_path: Path) -> list[int]:
 
 
 def _decoder_cv_feasible(y: np.ndarray, cfg: DecoderConfig) -> tuple[bool, str | None]:
-	"""Return whether nested CV decoding can run (outer + inner)."""
+	"""Return whether K-fold decoding can run (outer folds only)."""
 	y = np.asarray(y, dtype=int).ravel()
 	try:
 		folds = _stratified_kfold_indices(y, int(cfg.n_splits), np.random.default_rng(int(cfg.seed)))
 	except Exception as e:
 		return False, f"outer_cv: {type(e).__name__}: {e}"
-	for tr, _te in folds:
-		y_tr = np.asarray(y[tr], dtype=int)
-		try:
-			_ = _stratified_kfold_indices(y_tr, int(cfg.n_splits_inner), np.random.default_rng(int(cfg.seed) + 1))
-		except Exception as e:
-			return False, f"inner_cv: {type(e).__name__}: {e}"
 	return True, None
 
 
@@ -1059,7 +1026,7 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 	if not logs_path.exists():
 		with open(logs_path, "w", encoding="utf-8") as f:
 			f.write("guidedBgpfa logs (append-only)\n")
-			f.write("run\teval\tsteps\tscore\tplateau\tdecline\twin\tlen_bins\tdims\n")
+			f.write("run\teval\tsteps\tprop\tauc\tdims\n")
 	for subj in cfg.subjects:
 		rat_id_msg = subj.rat_id
 		print(f"guidedBgpfa | csv={subj.csv_path} | rat_id={rat_id_msg}")
@@ -1103,15 +1070,15 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 			f.write(
 				"# bgpfa: "
 				+ f"d_fit={cfg.bgpfa.d_fit} ell0_bins={cfg.bgpfa.ell0_bins} rho={cfg.bgpfa.rho} "
-				+ f"max_steps={cfg.bgpfa.max_steps} steps_per_eval={cfg.bgpfa.steps_per_eval} "
-				+ f"plateau_rel={cfg.bgpfa.plateau_rel} plateau_min_score={cfg.bgpfa.plateau_min_score} "
-				+ f"patience_evals={cfg.bgpfa.patience_evals} decline_patience={cfg.bgpfa.decline_patience}\n"
+				+ f"max_steps={cfg.bgpfa.max_steps} steps_per_eval={cfg.bgpfa.steps_per_eval}\n"
 			)
 			f.write(
 				"# decoder: "
+				+ f"properties={list(cfg.decoder.properties)} win_agg={cfg.decoder.win_agg} "
+				+ f"baseline_tmax_sec={cfg.decoder.baseline_tmax_sec} post_tmin_sec={cfg.decoder.post_tmin_sec} flatness_win_bins={cfg.decoder.flatness_win_bins} "
 				+ f"minL={cfg.decoder.min_window_bins} maxL={cfg.decoder.max_window_bins} "
 				+ f"start_step={cfg.decoder.start_step_bins} len_step={cfg.decoder.len_step_bins} "
-				+ f"n_splits={cfg.decoder.n_splits} n_shuffles={cfg.decoder.n_shuffles} reg_grid={list(cfg.decoder.reg_grid)}\n"
+				+ f"n_splits={cfg.decoder.n_splits} lda_reg={cfg.decoder.lda_reg} seed={cfg.decoder.seed} n_jobs={cfg.decoder.n_jobs}\n"
 			)
 
 		# 2) Fit bGPFA
@@ -1141,15 +1108,8 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 			checkpoint_stem=str(out_stem),
 		)
 
-		# 3) Decode (optional)
-		dec: DecoderResult | None
-		if enable_guidance:
-			dec = decode_from_latents_guided(fit=fit, cfg=cfg.decoder)
-		else:
-			dec = None
-
-		# 4) Export
-		export_guided_outputs(out_dir=run_paths.run_dir, subject=subj, cfg=cfg, fit=fit, dec=dec)
+		# 3) Export
+		export_guided_outputs(out_dir=run_paths.run_dir, subject=subj, cfg=cfg, fit=fit)
 
 
 def main() -> None:
@@ -1364,388 +1324,455 @@ def _predict_linear(X: np.ndarray, w: np.ndarray, b: float) -> np.ndarray:
 	return (s >= 0.0).astype(int)
 
 
-def _sanitize_reg_grid(grid: tuple[float, ...] | list[float] | np.ndarray) -> np.ndarray:
-	arr = np.asarray(grid, dtype=float).ravel()
-	arr = arr[np.isfinite(arr) & (arr > 0.0)]
-	if int(arr.size) < 1:
-		arr = np.asarray([1e-6], dtype=float)
-	return arr
+def _resolve_n_jobs(n_jobs: int | None, *, default_cap: int) -> int:
+	"""Resolve a reasonable thread count for CPU-parallel work."""
+	if n_jobs is None:
+		slurm = os.environ.get("SLURM_CPUS_PER_TASK")
+		if slurm:
+			try:
+				return int(max(1, min(int(slurm), int(default_cap))))
+			except Exception:
+				pass
+		cpu = os.cpu_count() or 1
+		return int(max(1, min(int(cpu), int(default_cap))))
+	try:
+		return int(max(1, min(int(n_jobs), int(default_cap))))
+	except Exception:
+		return 1
 
 
-def _select_reg_by_cv(
-	X: np.ndarray,
-	y_sel: np.ndarray,
-	*,
-	reg_grid_sel: tuple[float, ...] | list[float] | np.ndarray,
-	n_splits_sel: int,
-	seed_sel: int,
-	prior: Literal["empirical", "equal"],
-) -> float:
-	X = np.asarray(X, dtype=float)
-	y_sel = np.asarray(y_sel, dtype=int).ravel()
-	regs = _sanitize_reg_grid(reg_grid_sel)
-	rng = np.random.default_rng(int(seed_sel))
-	folds_sel = _stratified_kfold_indices(y_sel, int(n_splits_sel), rng)
-	best_reg = float(regs[0])
-	best_score = -1.0
-	for rg in regs:
-		acc = []
-		for tr, te in folds_sel:
-			w, b = _fit_lda_binary(X[tr], y_sel[tr], reg=float(rg), prior=prior)
-			pred = _predict_linear(X[te], w, b)
-			acc.append(float(np.mean(pred == y_sel[te])))
-		sc = float(np.mean(acc)) if acc else float("nan")
-		if np.isfinite(sc) and (sc > best_score + 1e-12):
-			best_score = float(sc)
-			best_reg = float(rg)
-	return float(best_reg)
+def _rankdata_average_ties(x: np.ndarray) -> np.ndarray:
+	"""Return 1-based ranks with average ranks for ties."""
+	x = np.asarray(x, dtype=float).ravel()
+	n = int(x.size)
+	if n == 0:
+		return np.zeros((0,), dtype=float)
+	order = np.argsort(x, kind="mergesort")
+	xs = x[order]
+	ranks = np.empty((n,), dtype=float)
+	i = 0
+	while i < n:
+		j = i + 1
+		while j < n and float(xs[j]) == float(xs[i]):
+			j += 1
+		avg_rank = 0.5 * (float(i + 1) + float(j))
+		ranks[order[i:j]] = float(avg_rank)
+		i = j
+	return ranks
 
 
-def _choose_decoder_dims(*, order: np.ndarray, cfg: DecoderConfig, d_fit: int) -> tuple[int, int, int]:
-	if int(d_fit) < 3:
-		raise ValueError("Need d_fit>=3 for 3D plane visualization")
-	mode = str(cfg.dims_mode).lower()
-	if mode == "manual":
-		d = tuple(int(x) for x in cfg.dims_manual)
-		if len(d) != 3:
-			raise ValueError("dims_manual must have 3 entries")
-		if any((x < 0 or x >= int(d_fit)) for x in d):
-			raise ValueError("dims_manual out of range")
-		return d  # type: ignore
-	# ard_top3
+def auc_roc(y_true: np.ndarray, y_score: np.ndarray) -> float:
+	"""Compute ROC-AUC for binary labels using rank statistic (no sklearn)."""
+	y_true = np.asarray(y_true, dtype=int).ravel()
+	y_score = np.asarray(y_score, dtype=float).ravel()
+	if int(y_true.size) != int(y_score.size):
+		raise ValueError("y_true/y_score size mismatch")
+	pos = y_true > 0
+	neg = ~pos
+	n_pos = int(np.sum(pos))
+	n_neg = int(np.sum(neg))
+	if n_pos < 1 or n_neg < 1:
+		return float("nan")
+	ranks = _rankdata_average_ties(y_score)
+	sum_ranks_pos = float(np.sum(ranks[pos]))
+	u_pos = sum_ranks_pos - (n_pos * (n_pos + 1) / 2.0)
+	auc = u_pos / float(max(1, n_pos * n_neg))
+	return float(auc)
+
+
+def _choose_top3_dims(*, order: np.ndarray, d_fit: int) -> tuple[int, int, int]:
+	"""Choose 3 latent dims using ARD order (fallback to 0,1,2)."""
+	if int(d_fit) < 1:
+		return (0, 0, 0)
 	ord = np.asarray(order, dtype=int).ravel()
-	if int(ord.size) < 3:
-		return (0, 1, 2)
-	d = tuple(int(x) for x in ord[:3].tolist())
-	return d  # type: ignore
+	if int(ord.size) >= 3:
+		idx = [int(x) for x in ord[:3].tolist()]
+	else:
+		idx = [0, 1, 2]
+	idx = [int(np.clip(i, 0, max(0, int(d_fit) - 1))) for i in idx]
+	# Ensure length 3.
+	while len(idx) < 3:
+		idx.append(int(idx[-1] if idx else 0))
+	return (int(idx[0]), int(idx[1]), int(idx[2]))
 
 
-def _decode_press_window_search_variable(
-	lat_mu: np.ndarray,
+def _post_mask_from_t(t_sec: np.ndarray, *, post_tmin_sec: float) -> np.ndarray:
+	t = np.asarray(t_sec, dtype=float).ravel()
+	mask = t >= float(post_tmin_sec)
+	if int(np.sum(mask)) < 3:
+		# Fallback: use all bins (keeps evaluation from hard-failing).
+		mask = np.ones((int(t.size),), dtype=bool)
+	return mask.astype(bool)
+
+
+def _flatness_score(x: np.ndarray, *, eps: float) -> float:
+	"""Rotation-invariant flatness in [0,1] based on best-fit plane thickness."""
+	x = np.asarray(x, dtype=float)
+	if x.ndim != 2 or int(x.shape[1]) != 3:
+		return float("nan")
+	M = int(x.shape[0])
+	if M < 3:
+		return float("nan")
+	xc = x - np.mean(x, axis=0, keepdims=True)
+	C = (xc.T @ xc) / float(max(1, M))
+	try:
+		evals = np.linalg.eigvalsh(C)
+	except np.linalg.LinAlgError:
+		return float("nan")
+	evals = np.sort(np.maximum(evals, 0.0))
+	s = float(np.sum(evals))
+	if s <= float(eps):
+		return float("nan")
+	thickness = float(evals[0] / s)
+	return float(1.0 - thickness)
+
+
+def _sliding_window_flatness(x: np.ndarray, *, win_bins: int, eps: float) -> np.ndarray:
+	"""Compute flatness(t) over a centered sliding window.
+
+	x: (n_trials,T,3) baseline-centered.
+	"""
+	x = np.asarray(x, dtype=float)
+	if x.ndim != 3 or int(x.shape[2]) != 3:
+		raise ValueError("x must be (n_trials,T,3)")
+	n, T, _ = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]))
+	win = int(max(3, int(win_bins)))
+	if win % 2 == 0:
+		win += 1
+	h = win // 2
+	out = np.zeros((n, T), dtype=float)
+	for t in range(T):
+		i0 = int(max(0, t - h))
+		i1 = int(min(T, t + h + 1))
+		for i in range(n):
+			out[i, t] = float(_flatness_score(x[i, i0:i1, :], eps=float(eps)))
+	return out
+
+
+def _compute_property_channels_from_latents(
 	*,
-	y: np.ndarray,
-	dims: tuple[int, int, int],
+	lat_mu: np.ndarray,
 	t_sec: np.ndarray,
-	min_window_bins: int,
-	max_window_bins: int,
-	start_step_bins: int,
-	len_step_bins: int,
-	n_splits: int,
-	n_splits_inner: int,
-	n_shuffles: int,
-	reg_grid: tuple[float, ...] | list[float] | np.ndarray,
-	seed: int,
-	n_jobs: int | None = None,
-) -> tuple[
-	np.ndarray,
-	np.ndarray,
-	np.ndarray,
-	np.ndarray,
-	np.ndarray,
-	np.ndarray,
-	np.ndarray,
-	np.ndarray,
-	np.ndarray,
-	np.ndarray,
-]:
+	dims: tuple[int, int, int],
+	cfg: DecoderConfig,
+) -> dict[str, np.ndarray]:
+	"""Compute per-trial time-series channels for trajectory properties.
+
+	Returns a dict of {property_name: array(n_trials,T)}.
+	"""
 	lat_mu = np.asarray(lat_mu, dtype=float)
-	y = np.asarray(y, dtype=int).ravel()
-	tt = np.asarray(t_sec, dtype=float).ravel()
+	t = np.asarray(t_sec, dtype=float).ravel()
 	if lat_mu.ndim != 3:
 		raise ValueError("lat_mu must be (n_trials,T,d)")
 	n_trials, T, d_fit = (int(lat_mu.shape[0]), int(lat_mu.shape[1]), int(lat_mu.shape[2]))
-	if int(y.size) != int(n_trials):
-		raise ValueError("y must match n_trials")
-	if int(tt.size) != int(T):
-		tt = np.arange(T, dtype=float)
+	if int(t.size) != int(T):
+		t = np.arange(T, dtype=float)
+	dd = np.asarray([int(dims[0]), int(dims[1]), int(dims[2])], dtype=int)
+	dd = np.clip(dd, 0, max(0, int(d_fit) - 1))
+	lat3 = np.asarray(lat_mu[:, :, dd], dtype=float)  # (n_trials,T,3)
 
-	minL = int(max(1, min_window_bins))
-	maxL = int(max(minL, max_window_bins))
-	maxL = int(min(maxL, T))
-	start_step_bins = int(max(1, start_step_bins))
-	len_step_bins = int(max(1, len_step_bins))
+	# Baseline-center by per-trial mean over baseline window.
+	baseline_mask = t <= float(cfg.baseline_tmax_sec)
+	if int(np.sum(baseline_mask)) < 2:
+		baseline_mask = np.zeros((int(T),), dtype=bool)
+		baseline_mask[: min(2, int(T))] = True
+	base = np.mean(lat3[:, baseline_mask, :], axis=1, keepdims=True)
+	x = lat3 - base
 
-	# Enumerate windows (ordering must remain stable for tie-break rules downstream).
-	windows_t0: list[int] = []
-	windows_t1: list[int] = []
-	for L in range(int(minL), int(maxL) + 1, int(len_step_bins)):
-		for t0 in range(0, int(T) - int(L) + 1, int(start_step_bins)):
-			windows_t0.append(int(t0))
-			windows_t1.append(int(t0 + L))
-	if not windows_t0:
-		windows_t0 = [0]
-		windows_t1 = [int(T)]
+	# Determine which properties are needed.
+	props = {str(p) for p in (cfg.properties or ())}
+	need_all = not bool(props)
+	need_distance = need_all or ("distance" in props)
+	need_speed = need_all or ("speed" in props)
+	need_accel = need_all or ("accel" in props)
+	need_curvature = need_all or ("curvature" in props)
+	need_turn = need_all or ("turn_angle" in props)
+	need_flatness = need_all or ("flatness" in props)
 
-	t0s = np.asarray(windows_t0, dtype=int)
-	t1s = np.asarray(windows_t1, dtype=int)
-	Ls = (t1s - t0s).astype(int)
-	W = int(t0s.size)
+	out: dict[str, np.ndarray] = {}
 
-	# Fixed folds for this evaluation.
-	rng_folds = np.random.default_rng(int(seed))
-	folds = _stratified_kfold_indices(y, int(n_splits), rng_folds)
-	reg_grid_arr = np.asarray(reg_grid, dtype=float).ravel()
-	reg_grid_arr = reg_grid_arr[np.isfinite(reg_grid_arr) & (reg_grid_arr > 0.0)]
-	if int(reg_grid_arr.size) < 1:
-		reg_grid_arr = np.asarray([1e-6], dtype=float)
-	n_splits_inner = int(max(2, int(n_splits_inner)))
+	# Distance from baseline.
+	if need_distance:
+		out["distance"] = np.asarray(np.linalg.norm(x, axis=2), dtype=float)
 
-	# Precompute inner folds per outer fold (stable across windows within this eval).
-	inner_folds_by_outer: list[list[tuple[np.ndarray, np.ndarray]]] = []
-	for k_fold, (tr, _te) in enumerate(folds):
-		ytr = np.asarray(y[tr], dtype=int)
-		rng_inner = np.random.default_rng(int(seed) + 7919 * int(k_fold) + 17)
+	# Derivatives using actual time spacing (fallback to uniform bins).
+	need_v = need_speed or need_accel or need_curvature or need_turn
+	need_a = need_accel or need_curvature
+	if need_v:
 		try:
-			inner_folds_by_outer.append(_stratified_kfold_indices(ytr, int(n_splits_inner), rng_inner))
+			v = np.gradient(x, t, axis=1)
 		except Exception:
-			inner_folds_by_outer.append([])
+			v = np.gradient(x, axis=1)
+		if need_a:
+			try:
+				a = np.gradient(v, t, axis=1)
+			except Exception:
+				a = np.gradient(v, axis=1)
 
-	# Per-bin decoding (A(t), A_shuf(t)) with matched CV + shuffle.
-	d = np.array([int(dims[0]), int(dims[1]), int(dims[2])], dtype=int)
-	lat_d = np.asarray(lat_mu[:, :, d], dtype=float)  # (n_trials,T,3)
-
-	A_t = np.zeros((T,), dtype=float)
-	A_shuf_t = np.zeros((T,), dtype=float)
-
-	def _score_bin(ti: int) -> tuple[int, float, float]:
-		X = np.asarray(lat_d[:, int(ti), :], dtype=float)  # (n_trials,3)
-		# Nested CV: choose reg on each outer fold via inner CV on training split.
-		outer_regs: list[float] = []
-		acc_outer: list[float] = []
-		for k_fold, (tr, te) in enumerate(folds):
-			Xtr = np.asarray(X[tr], dtype=float)
-			ytr = np.asarray(y[tr], dtype=int)
-			best_reg = float(reg_grid_arr[0])
-			best_score = -1.0
-			inner_folds = inner_folds_by_outer[int(k_fold)]
-			if inner_folds:
-				for rg in reg_grid_arr:
-					acc_in = []
-					for tr2, te2 in inner_folds:
-						w2, b2 = _fit_lda_binary(Xtr[tr2], ytr[tr2], reg=float(rg), prior="empirical")
-						pred2 = _predict_linear(Xtr[te2], w2, b2)
-						acc_in.append(float(np.mean(pred2 == ytr[te2])))
-					sc = float(np.mean(acc_in)) if acc_in else float("nan")
-					if np.isfinite(sc) and (sc > best_score + 1e-12):
-						best_score = float(sc)
-						best_reg = float(rg)
-			outer_regs.append(float(best_reg))
-			w, b = _fit_lda_binary(X[tr], y[tr], reg=float(best_reg), prior="empirical")
-			pred = _predict_linear(X[te], w, b)
-			acc_outer.append(float(np.mean(pred == y[te])))
-		A = float(np.mean(acc_outer)) if acc_outer else float("nan")
-
-		# Shuffle baseline: shuffle training labels within each fold, evaluate on true test labels.
-		rng_sh = np.random.default_rng(int(seed) + 1000003 * int(ti))
-		acc_sh = []
-		for _ in range(int(max(1, n_shuffles))):
-			acc_k = []
-			for k_fold, (tr, te) in enumerate(folds):
-				ytr_sh = rng_sh.permutation(y[tr])
-				w, b = _fit_lda_binary(X[tr], ytr_sh, reg=float(outer_regs[k_fold]), prior="empirical")
-				pred = _predict_linear(X[te], w, b)
-				acc_k.append(float(np.mean(pred == y[te])))
-			acc_sh.append(float(np.mean(acc_k)) if acc_k else float("nan"))
-		A_sh = float(np.mean(acc_sh)) if acc_sh else float("nan")
-		return int(ti), float(A), float(A_sh)
-
-	# Use all allocated cores by default (Slurm), but never more than T.
-	if n_jobs is None:
-		n_jobs = int(os.environ.get("SLURM_CPUS_PER_TASK", "1"))
-	try:
-		n_jobs_i = int(n_jobs)
-	except Exception:
-		n_jobs_i = 1
-	n_jobs_i = int(max(1, min(int(n_jobs_i), int(T))))
-
-	if int(n_jobs_i) <= 1 or int(T) <= 1:
-		for ti in range(int(T)):
-			_, A, A_sh = _score_bin(int(ti))
-			A_t[int(ti)] = float(A)
-			A_shuf_t[int(ti)] = float(A_sh)
-	else:
-		with ThreadPoolExecutor(max_workers=int(n_jobs_i)) as ex:
-			for ti, A, A_sh in ex.map(_score_bin, range(int(T))):
-				A_t[int(ti)] = float(A)
-				A_shuf_t[int(ti)] = float(A_sh)
-
-	deltaA_t = A_t - A_shuf_t
-
-	# Window score is mean(A(t)) - mean(A_shuf(t)) over bins in the window.
-	csA = np.concatenate([[0.0], np.cumsum(A_t, dtype=float)])
-	csB = np.concatenate([[0.0], np.cumsum(A_shuf_t, dtype=float)])
-	sumA = csA[t1s] - csA[t0s]
-	sumB = csB[t1s] - csB[t0s]
-	den = np.maximum(Ls.astype(float), 1.0)
-	A_win = (sumA / den).astype(float)
-	A_shuf = (sumB / den).astype(float)
-	deltaA = (A_win - A_shuf).astype(float)
-
-	win_t0 = tt[t0s].astype(float)
-	win_t1 = tt[np.maximum(t1s - 1, 0)].astype(float)
-	win_tc = tt[t0s + np.maximum((Ls - 1) // 2, 0)].astype(float)
-	win_len = Ls.astype(int)
-
-	return win_t0, win_t1, win_tc, win_len, A_win, A_shuf, deltaA, A_t, A_shuf_t, deltaA_t
-
-
-def _decode_press_from_latents(
-	*,
-	lat_mu: np.ndarray,
-	t_sec: np.ndarray,
-	y: np.ndarray,
-	dims: tuple[int, int, int],
-	cfg: DecoderConfig,
-	compute_fixed_plane: bool = True,
-) -> DecoderResult:
-	win_t0, win_t1, win_tc, win_len, A_win, A_shuf, deltaA, A_t, A_shuf_t, deltaA_t = _decode_press_window_search_variable(
-		lat_mu,
-		y=y,
-		dims=dims,
-		t_sec=t_sec,
-		min_window_bins=int(cfg.min_window_bins),
-		max_window_bins=int(cfg.max_window_bins),
-		start_step_bins=int(cfg.start_step_bins),
-		len_step_bins=int(cfg.len_step_bins),
-		n_splits=int(cfg.n_splits),
-		n_splits_inner=int(cfg.n_splits_inner),
-		n_shuffles=int(cfg.n_shuffles),
-		reg_grid=tuple(float(x) for x in cfg.reg_grid),
-		seed=int(cfg.seed),
-	)
-
-	# Choose best window by deltaA; tie-break by LONGER window then earlier.
-	if int(deltaA.size) < 1:
-		raise ValueError("No windows evaluated")
-	best = int(np.nanargmax(deltaA))
-	# tie-break
-	best_val = float(deltaA[best])
-	cands = np.flatnonzero(np.isfinite(deltaA) & (np.abs(deltaA - best_val) <= 1e-12))
-	if int(cands.size) > 1:
-		lens = win_len[cands]
-		max_len = int(np.max(lens))
-		c2 = cands[lens == max_len]
-		if int(c2.size) > 1:
-			# earliest start
-			best = int(c2[int(np.argmin(win_t0[c2]))])
+		if need_speed or need_curvature:
+			speed = np.linalg.norm(v, axis=2)
+			if need_speed:
+				out["speed"] = np.asarray(speed, dtype=float)
 		else:
-			best = int(c2[0])
+			speed = None
 
-	chosen_t0 = float(win_t0[best])
-	chosen_t1 = float(win_t1[best])
-	chosen_len = int(win_len[best])
+		if need_accel:
+			out["accel"] = np.asarray(np.linalg.norm(a, axis=2), dtype=float)
 
-	# Bin-matched curves: A(t), A_shuf(t), deltaA(t).
-	# We compute these as part of the window search; return them for plotting.
-	if bool(compute_fixed_plane):
-		A_fixed = np.asarray(A_t, dtype=float)
-		A_shuf_fixed = np.asarray(A_shuf_t, dtype=float)
-		deltaA_fixed = np.asarray(deltaA_t, dtype=float)
-	else:
-		A_fixed = np.zeros((0,), dtype=float)
-		A_shuf_fixed = np.zeros((0,), dtype=float)
-		deltaA_fixed = np.zeros((0,), dtype=float)
+		if need_curvature:
+			# Curvature magnitude: ||v x a|| / ||v||^3
+			cross = np.cross(v, a, axis=2)
+			num = np.linalg.norm(cross, axis=2)
+			spd = speed if speed is not None else np.linalg.norm(v, axis=2)
+			den = np.maximum(np.power(np.maximum(spd, float(cfg.eps)), 3.0), float(cfg.eps))
+			out["curvature"] = np.asarray(num / den, dtype=float)
 
-	# Guidance scalar: chosen window deltaA (the window itself is chosen by max(deltaA)).
-	dec_score = float(deltaA[best])
+		if need_turn:
+			# Turn severity: angle between consecutive velocity vectors (radians)
+			turn_angle = np.zeros((n_trials, T), dtype=float)
+			v1 = v[:, 1:, :]
+			v0 = v[:, :-1, :]
+			dot = np.sum(v1 * v0, axis=2)
+			n1 = np.linalg.norm(v1, axis=2)
+			n0 = np.linalg.norm(v0, axis=2)
+			den2 = np.maximum(n1 * n0, float(cfg.eps))
+			cc = np.clip(dot / den2, -1.0, 1.0)
+			turn_angle[:, 1:] = np.arccos(cc)
+			out["turn_angle"] = np.asarray(turn_angle, dtype=float)
 
-	return DecoderResult(
-		win_t0=np.asarray(win_t0, dtype=float),
-		win_t1=np.asarray(win_t1, dtype=float),
-		win_tc=np.asarray(win_tc, dtype=float),
-		win_len_bins=np.asarray(win_len, dtype=int),
-		deltaA_win=np.asarray(deltaA, dtype=float),
-		chosen_window=(chosen_t0, chosen_t1),
-		chosen_window_len_bins=int(chosen_len),
-		chosen_dims=(int(dims[0]), int(dims[1]), int(dims[2])),
-		A_fixed=np.asarray(A_fixed, dtype=float),
-		A_shuf_fixed=np.asarray(A_shuf_fixed, dtype=float),
-		deltaA_fixed=np.asarray(deltaA_fixed, dtype=float),
-		dec_score=float(dec_score),
-	)
-def _history_from_model_info(model_info: dict[str, object] | None) -> GuidedHistory:
-	if not model_info:
-		return GuidedHistory(
-			eval_idx=np.zeros((0,), dtype=int),
-			steps=np.zeros((0,), dtype=int),
-			dataset_passes=np.zeros((0,), dtype=float),
-			dec_score=np.zeros((0,), dtype=float),
-			chosen_t0=np.zeros((0,), dtype=float),
-			chosen_t1=np.zeros((0,), dtype=float),
-			chosen_len_bins=np.zeros((0,), dtype=int),
+	if need_flatness:
+		out["flatness"] = np.asarray(
+			_sliding_window_flatness(x, win_bins=int(cfg.flatness_win_bins), eps=float(cfg.eps)),
+			dtype=float,
 		)
-	return GuidedHistory(
-		eval_idx=np.asarray(model_info.get("guided_history_eval_idx", []), dtype=int),
-		steps=np.asarray(model_info.get("guided_history_steps", []), dtype=int),
-		dataset_passes=np.asarray(model_info.get("guided_history_dataset_passes", []), dtype=float),
-		dec_score=np.asarray(model_info.get("guided_history_dec_score", []), dtype=float),
-		chosen_t0=np.asarray(model_info.get("guided_history_chosen_t0", []), dtype=float),
-		chosen_t1=np.asarray(model_info.get("guided_history_chosen_t1", []), dtype=float),
-		chosen_len_bins=np.asarray(model_info.get("guided_history_chosen_len_bins", []), dtype=int),
-	)
+
+	# If a property list was provided, filter strictly to it.
+	if props:
+		out = {k: v for (k, v) in out.items() if str(k) in props}
+	return out
 
 
-def _plot_training_progress(*, hist: GuidedHistory, out_path: Path, export_steps: int | None, export_reason: str | None) -> None:
+def _decode_post_auc_1d(
+	x: np.ndarray,
+	y: np.ndarray,
+	post_mask: np.ndarray,
+	agg: str,
+	n_splits: int,
+	seed: int,
+	lda_reg: float,
+) -> float:
+	"""K-fold AUC on a single channel aggregated over the post window."""
+	x = np.asarray(x, dtype=float)
+	y = np.asarray(y, dtype=int).ravel()
+	mask = np.asarray(post_mask, dtype=bool).ravel()
+	if x.ndim != 2:
+		raise ValueError("x must be (n_trials,T)")
+	if int(x.shape[0]) != int(y.size):
+		raise ValueError("x/y size mismatch")
+	if int(mask.size) != int(x.shape[1]):
+		mask = np.ones((int(x.shape[1]),), dtype=bool)
+	if int(np.sum(mask)) < 2:
+		mask = np.ones((int(x.shape[1]),), dtype=bool)
+	if str(agg).lower() == "max":
+		feat = np.nanmax(x[:, mask], axis=1)
+	else:
+		feat = np.nanmean(x[:, mask], axis=1)
+	Xf = np.asarray(feat, dtype=float)[:, None]
+	try:
+		folds = _stratified_kfold_indices(y, int(n_splits), np.random.default_rng(int(seed)))
+	except Exception:
+		return float("nan")
+	auc_folds: list[float] = []
+	for tr, te in folds:
+		try:
+			w, b = _fit_lda_binary(Xf[tr], y[tr], reg=float(lda_reg), prior="equal")
+			score = (Xf[te] @ w) + float(b)
+			auc_folds.append(float(auc_roc(y[te], score)))
+		except Exception:
+			auc_folds.append(float("nan"))
+	return float(np.nanmean(np.asarray(auc_folds, dtype=float)))
+
+
+@dataclass(frozen=True)
+class WindowCurvePoint:
+	t0: float
+	t1: float
+	tc: float
+	auc: float
+
+
+def _decode_sliding_window_curve_1d(
+	*,
+	x: np.ndarray,
+	y: np.ndarray,
+	t_sec: np.ndarray,
+	win_len_bins: int,
+	step_bins: int,
+	agg: str,
+	n_splits: int,
+	seed: int,
+	lda_reg: float,
+	valid_mask: np.ndarray,
+) -> list[WindowCurvePoint]:
+	"""Compute AUC(tc) for a fixed-length sliding window over a 1D channel."""
+	x = np.asarray(x, dtype=float)
+	y = np.asarray(y, dtype=int).ravel()
+	t = np.asarray(t_sec, dtype=float).ravel()
+	if x.ndim != 2:
+		raise ValueError("x must be (n_trials,T)")
+	n_trials, T = (int(x.shape[0]), int(x.shape[1]))
+	if int(y.size) != int(n_trials):
+		raise ValueError("x/y size mismatch")
+	if int(t.size) != int(T):
+		t = np.arange(T, dtype=float)
+	mask = np.asarray(valid_mask, dtype=bool).ravel()
+	if int(mask.size) != int(T):
+		mask = np.ones((int(T),), dtype=bool)
+	idx_valid = np.flatnonzero(mask)
+	if int(idx_valid.size) < 3:
+		idx_valid = np.arange(T, dtype=int)
+	start = int(idx_valid[0])
+	stop = int(idx_valid[-1])
+
+	win = int(max(3, int(win_len_bins)))
+	step = int(max(1, int(step_bins)))
+	if win > T:
+		win = int(T)
+	# Ensure windows remain inside [start, stop].
+	max_i0 = int(max(start, stop - win + 1))
+
+	try:
+		folds = _stratified_kfold_indices(y, int(n_splits), np.random.default_rng(int(seed)))
+	except Exception:
+		return []
+
+	out: list[WindowCurvePoint] = []
+	for i0 in range(int(start), int(max_i0) + 1, int(step)):
+		i1 = int(i0 + win)
+		if i1 > int(T):
+			break
+		# Aggregate feature.
+		if str(agg).lower() == "max":
+			feat = np.nanmax(x[:, i0:i1], axis=1)
+		else:
+			feat = np.nanmean(x[:, i0:i1], axis=1)
+		Xf = np.asarray(feat, dtype=float)[:, None]
+		auc_folds: list[float] = []
+		for tr, te in folds:
+			try:
+				w, b = _fit_lda_binary(Xf[tr], y[tr], reg=float(lda_reg), prior="equal")
+				score = (Xf[te] @ w) + float(b)
+				auc_folds.append(float(auc_roc(y[te], score)))
+			except Exception:
+				auc_folds.append(float("nan"))
+		auc = float(np.nanmean(np.asarray(auc_folds, dtype=float)))
+		t0 = float(t[int(i0)])
+		t1 = float(t[int(i1 - 1)])
+		tc = float(t[int(i0 + (win - 1) // 2)])
+		out.append(WindowCurvePoint(t0=t0, t1=t1, tc=tc, auc=float(auc)))
+	return out
+
+
+def _write_window_curve_csv(path: Path, curve: list[WindowCurvePoint]) -> None:
+	path = Path(path)
+	path.parent.mkdir(parents=True, exist_ok=True)
+	with open(path, "w", newline="", encoding="utf-8") as f:
+		w = csv.writer(f)
+		w.writerow(["t0", "t1", "tc", "auc"])
+		for pt in curve:
+			w.writerow([f"{float(pt.t0):.6g}", f"{float(pt.t1):.6g}", f"{float(pt.tc):.6g}", f"{float(pt.auc):.6g}"])
+
+
+def _guided_properties_from_model_info(model_info: dict[str, object] | None) -> list[str]:
+	if not model_info:
+		return []
+	props = model_info.get("guided_properties")
+	if props is None:
+		return []
+	try:
+		arr = np.asarray(props)
+		return [str(x) for x in arr.tolist()]
+	except Exception:
+		return []
+
+
+def _plot_property_training_curve(*, steps: np.ndarray, auc: np.ndarray, out_path: Path, title: str) -> None:
 	out_path = Path(out_path)
 	out_path.parent.mkdir(parents=True, exist_ok=True)
+	steps = np.asarray(steps, dtype=float).ravel()
+	auc = np.asarray(auc, dtype=float).ravel()
 	fig, ax = plt.subplots(figsize=(7.2, 4.4), constrained_layout=True)
-	if int(hist.dataset_passes.size) > 0:
-		ax.plot(hist.dataset_passes, hist.dec_score, "-o", ms=4, lw=1.5, c="k")
-		title = "Decoder-guided training progress"
-		if export_steps is not None and int(hist.steps.size) > 0:
-			xs = np.asarray(hist.steps, dtype=float)
-			x0 = float(export_steps)
-			if np.any(np.asarray(hist.steps, dtype=int) == int(export_steps)):
-				idx = int(np.flatnonzero(np.asarray(hist.steps, dtype=int) == int(export_steps))[-1])
-			else:
-				idx = int(np.nanargmin(np.abs(xs - x0)))
-			y0 = float(np.asarray(hist.dec_score, dtype=float)[idx])
-			ax.scatter([x0], [y0], s=80, c="b", marker="s", zorder=6)
-			ax.axvline(x0, c="b", lw=1.2, alpha=0.6)
-			if export_reason:
-				title = f"{title} (export: {export_reason})"
-		ax.set_title(title)
-		ax.set_xlabel("dataset_passes (full-batch steps)")
-		ax.set_ylabel("decoder score (deltaA)")
+	if int(steps.size) > 0 and int(auc.size) == int(steps.size):
+		ax.plot(steps, auc, "-o", ms=3.5, lw=1.5, c="k")
+		ax.set_ylim(0.0, 1.0)
+		ax.set_xlabel("training step")
+		ax.set_ylabel("AUC")
+		ax.set_title(str(title))
+		ax.grid(True, alpha=0.25)
 	else:
-		ax.set_title("Decoder-guided training progress (no history)")
+		ax.set_title(str(title) + " (no history)")
 		ax.set_axis_off()
 	fig.savefig(out_path, dpi=220)
 	plt.close(fig)
 	print("saved:", out_path)
 
 
-def _plot_window_decoder_curve(*, dec: DecoderResult, out_path: Path, title: str) -> None:
+def _plot_property_mean_curve(*, t_sec: np.ndarray, x: np.ndarray, y: np.ndarray, out_path: Path, title: str) -> None:
 	out_path = Path(out_path)
 	out_path.parent.mkdir(parents=True, exist_ok=True)
+	t = np.asarray(t_sec, dtype=float).ravel()
+	x = np.asarray(x, dtype=float)
+	y = np.asarray(y, dtype=int).ravel()
+	if x.ndim != 2:
+		raise ValueError("x must be (n_trials,T)")
+	if int(t.size) != int(x.shape[1]):
+		t = np.arange(int(x.shape[1]), dtype=float)
+	pos = y > 0
+	neg = ~pos
+
+	def _mean_sem(A: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+		A = np.asarray(A, dtype=float)
+		m = np.nanmean(A, axis=0)
+		s = np.nanstd(A, axis=0, ddof=0)
+		n = int(A.shape[0])
+		sem = s / float(max(1, int(n)) ** 0.5)
+		return m, sem
+
 	fig, ax = plt.subplots(figsize=(7.2, 4.4), constrained_layout=True)
-	# scatter; size encodes window length
-	sz = 18.0 + 2.0 * (np.asarray(dec.win_len_bins, dtype=float) - float(np.min(dec.win_len_bins)))
-	ax.scatter(dec.win_tc, dec.deltaA_win, s=sz, c="k", alpha=0.7)
-	best = int(np.nanargmax(dec.deltaA_win))
-	ax.scatter([dec.win_tc[best]], [dec.deltaA_win[best]], s=120, facecolors="none", edgecolors="r", lw=2)
-	ax.axvspan(float(dec.chosen_window[0]), float(dec.chosen_window[1]), color="r", alpha=0.08)
+	if int(np.sum(pos)) >= 1:
+		m1, e1 = _mean_sem(x[pos, :])
+		ax.plot(t, m1, c="C3", lw=2.0, label="press")
+		ax.fill_between(t, m1 - e1, m1 + e1, color="C3", alpha=0.18, linewidth=0)
+	if int(np.sum(neg)) >= 1:
+		m0, e0 = _mean_sem(x[neg, :])
+		ax.plot(t, m0, c="C0", lw=2.0, label="no-press")
+		ax.fill_between(t, m0 - e0, m0 + e0, color="C0", alpha=0.18, linewidth=0)
 	ax.set_title(str(title))
-	ax.set_xlabel("window center time (s)")
-	ax.set_ylabel("deltaA (A - A_shuf)")
+	ax.set_xlabel("time (s)")
+	ax.set_ylabel("channel value")
+	ax.grid(True, alpha=0.25)
+	ax.legend(frameon=False, loc="best")
 	fig.savefig(out_path, dpi=220)
 	plt.close(fig)
 	print("saved:", out_path)
 
 
-def _plot_fixed_plane_curve(*, t_sec: np.ndarray, dec: DecoderResult, out_path: Path) -> None:
+def _plot_window_curve(*, curve: list[WindowCurvePoint], out_path: Path, title: str) -> None:
 	out_path = Path(out_path)
 	out_path.parent.mkdir(parents=True, exist_ok=True)
-	t = np.asarray(t_sec, dtype=float).ravel()
 	fig, ax = plt.subplots(figsize=(7.2, 4.4), constrained_layout=True)
-	ax.plot(t, dec.A_fixed, c="k", lw=1.8, label="A(t)")
-	ax.plot(t, dec.A_shuf_fixed, c="0.55", lw=1.6, ls="--", label="A_shuf(t)")
-	ax.axvspan(float(dec.chosen_window[0]), float(dec.chosen_window[1]), color="r", alpha=0.08)
-	ax.set_title("Fixed-plane A(t) vs A_shuf(t) (plane chosen on best window)")
-	ax.set_xlabel("time (s)")
-	ax.set_ylabel("accuracy")
-	ax.set_ylim(0.0, 1.0)
-	ax.legend(frameon=False, loc="best")
+	if curve:
+		tc = np.asarray([pt.tc for pt in curve], dtype=float)
+		auc = np.asarray([pt.auc for pt in curve], dtype=float)
+		ax.plot(tc, auc, "-o", ms=3.0, lw=1.5, c="k")
+		ax.set_ylim(0.0, 1.0)
+		ax.set_xlabel("window center time (s)")
+		ax.set_ylabel("AUC")
+		ax.grid(True, alpha=0.25)
+		ax.set_title(str(title))
+	else:
+		ax.set_title(str(title) + " (no curve)")
+		ax.set_axis_off()
 	fig.savefig(out_path, dpi=220)
 	plt.close(fig)
 	print("saved:", out_path)

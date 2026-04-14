@@ -10,7 +10,8 @@ This folder is the standalone entrypoint for running **guided bGPFA** on MAGNOLI
   - `guidedBgpfalogs.txt` (append-only per run)
   - `run_metadata.json` and `pip_freeze.txt`
   - exported checkpoint under `checkpoints/`
-  - `*_latents.npz` and plots (`*.png`)
+  - `*_latents.npz`
+  - `latentDL/<stem>/` (per-property training AUC plots + final mean±SEM and sliding-window AUC plots)
 
 ## Interactive GPU session (recommended for setup)
 
@@ -86,7 +87,14 @@ Outputs:
 ## Running manually
 
 ```bash
-python magnolia-hpc/guidedBgpfa-hpc.py PFC_con_6.csv --mode decode_press --rat-id 1 --tmin 0.5 --tmax 3.5
+python magnolia-hpc/guidedBgpfa-hpc.py PFC_con_6.csv --rat-id 1 --tmin 0.5 --tmax 3.5
+```
+
+Optional knobs:
+
+```bash
+python magnolia-hpc/guidedBgpfa-hpc.py PFC_con_6.csv --rat-id 1 --max-steps 2000 --steps-per-eval 40
+python magnolia-hpc/guidedBgpfa-hpc.py PFC_con_6.csv --rat-id 1 --guidance-full-decoder
 ```
 
 To control where artifacts go:
