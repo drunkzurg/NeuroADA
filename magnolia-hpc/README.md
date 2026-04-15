@@ -11,7 +11,7 @@ This folder is the standalone entrypoint for running **guided bGPFA** on MAGNOLI
   - `run_metadata.json` and `pip_freeze.txt`
   - exported checkpoint under `checkpoints/`
   - `*_latents.npz`
-  - `latentDL/<stem>/` (per-property training AUC plots + final mean±SEM and sliding-window AUC plots)
+  - `latentDL/<stem>/` (per-property training AUC plots + final mean±SEM curves)
 
 ## Interactive GPU session (recommended for setup)
 

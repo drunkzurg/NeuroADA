@@ -19,7 +19,6 @@ Example: python magnolia-hpc/guidedBgpfa-hpc.py PFC_con_6.csv --rat-id 1 --tmin 
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import math
 import os
@@ -56,7 +55,7 @@ TRIAL_MAX: int = 150
 DS_TRIAL_TYPE: Literal["plus", "minus", "both"] = "plus"
 
 # Optional time window (seconds; applied after tensor building)
-DEFAULT_TMIN_SEC: float | None = 0.5
+DEFAULT_TMIN_SEC: float | None = -1
 DEFAULT_TMAX_SEC: float | None = 3.5
 
 # Output directory (relative to this script). All run artifacts are written here.
@@ -87,7 +86,7 @@ class BgpfaConfig:
 	d_fit: int = 5
 	ell0_bins: float = 4.0
 	rho: float = 2.0
-	max_steps: int = 10000
+	max_steps: int = 20000
 	n_mc: int = 50
 	lrate: float = 3e-3
 	ard: bool = True
@@ -120,9 +119,6 @@ class DecoderConfig:
 
 	During training (callback), we evaluate each property using a *fixed post window*
 	(`t_sec >= post_tmin_sec`) to keep the callback cheap.
-
-	After training (final export), we additionally compute sliding-window decoding
-	curves for multiple window lengths.
 	"""
 
 	# Which trajectory-property channels to compute/decode.
@@ -133,12 +129,6 @@ class DecoderConfig:
 	post_tmin_sec: float = 0.0
 	flatness_win_bins: int = 9
 	eps: float = 1e-8
-
-	# Sliding-window decoding settings (final export only).
-	min_window_bins: int = 3
-	max_window_bins: int = 10
-	start_step_bins: int = 1
-	len_step_bins: int = 1
 	win_agg: Literal["mean", "max"] = "mean"
 
 	# CV + classifier settings.
@@ -465,10 +455,6 @@ def fit_bgpfa_guided(
 			post_tmin_sec=float(dec_cfg.post_tmin_sec),
 			flatness_win_bins=int(dec_cfg.flatness_win_bins),
 			eps=float(dec_cfg.eps),
-			min_window_bins=int(dec_cfg.min_window_bins),
-			max_window_bins=int(dec_cfg.max_window_bins),
-			start_step_bins=int(max(2, int(dec_cfg.start_step_bins) * 3)),
-			len_step_bins=int(max(2, int(dec_cfg.len_step_bins) * 2)),
 			win_agg=str(dec_cfg.win_agg),
 			n_splits=int(min(3, int(dec_cfg.n_splits))),
 			lda_reg=float(dec_cfg.lda_reg),
@@ -715,7 +701,6 @@ def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRun
 	train_dir = _ensure_dir(latentdl_root / "training")
 	final_dir = _ensure_dir(latentdl_root / "final")
 	final_mean_dir = _ensure_dir(final_dir / "mean_curves")
-	final_win_dir = _ensure_dir(final_dir / "window_curves")
 
 	# 2a) Training curves (per property): decoding AUC over steps.
 	model_info = fit.model_info or {}
@@ -753,49 +738,6 @@ def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRun
 			out_path=final_mean_dir / f"{out_stem}__mean_sem__{str(p)}.png",
 			title=f"Final mean±SEM | {p} | {out_stem}",
 		)
-
-	# 2d) Final sliding-window decoding curves (multiple window lengths per property).
-	lengths = list(range(int(cfg.decoder.min_window_bins), int(cfg.decoder.max_window_bins) + 1, int(max(1, cfg.decoder.len_step_bins))))
-	lengths = [int(L) for L in lengths if int(L) >= 3]
-	post_mask = _post_mask_from_t(np.asarray(fit.t_sec, dtype=float), post_tmin_sec=float(cfg.decoder.post_tmin_sec))
-	max_workers = _resolve_n_jobs(cfg.decoder.n_jobs, default_cap=(len(props) * max(1, len(lengths))))
-
-	def _job(prop: str, win_len: int):
-		curve = _decode_sliding_window_curve_1d(
-			x=channels_final[prop],
-			y=y,
-			t_sec=np.asarray(fit.t_sec, dtype=float),
-			win_len_bins=int(win_len),
-			step_bins=int(cfg.decoder.start_step_bins),
-			agg=str(cfg.decoder.win_agg),
-			n_splits=int(cfg.decoder.n_splits),
-			seed=int(cfg.decoder.seed),
-			lda_reg=float(cfg.decoder.lda_reg),
-			valid_mask=np.asarray(post_mask, dtype=bool),
-		)
-		csv_path = final_win_dir / f"{out_stem}__win_curve__{prop}__L{int(win_len)}.csv"
-		png_path = final_win_dir / f"{out_stem}__win_curve__{prop}__L{int(win_len)}.png"
-		_write_window_curve_csv(csv_path, curve)
-		_plot_window_curve(
-			curve=curve,
-			out_path=png_path,
-			title=f"Final sliding window AUC | {prop} | L={int(win_len)} bins | {out_stem}",
-		)
-		return True
-
-	jobs: list[tuple[str, int]] = []
-	for p in props:
-		if str(p) not in channels_final:
-			continue
-		for L in lengths:
-			jobs.append((str(p), int(L)))
-
-	if max_workers > 1 and len(jobs) > 1:
-		with ThreadPoolExecutor(max_workers=max_workers) as ex:
-			_ = list(ex.map(lambda x: _job(x[0], x[1]), jobs))
-	else:
-		for (p, L) in jobs:
-			_job(str(p), int(L))
 
 
 # ============================================================
@@ -1076,8 +1018,6 @@ def run_guided_bgpfa(cfg: GuidedRunConfig) -> None:
 				"# decoder: "
 				+ f"properties={list(cfg.decoder.properties)} win_agg={cfg.decoder.win_agg} "
 				+ f"baseline_tmax_sec={cfg.decoder.baseline_tmax_sec} post_tmin_sec={cfg.decoder.post_tmin_sec} flatness_win_bins={cfg.decoder.flatness_win_bins} "
-				+ f"minL={cfg.decoder.min_window_bins} maxL={cfg.decoder.max_window_bins} "
-				+ f"start_step={cfg.decoder.start_step_bins} len_step={cfg.decoder.len_step_bins} "
 				+ f"n_splits={cfg.decoder.n_splits} lda_reg={cfg.decoder.lda_reg} seed={cfg.decoder.seed} n_jobs={cfg.decoder.n_jobs}\n"
 			)
 
@@ -1593,96 +1533,6 @@ def _decode_post_auc_1d(
 	return float(np.nanmean(np.asarray(auc_folds, dtype=float)))
 
 
-@dataclass(frozen=True)
-class WindowCurvePoint:
-	t0: float
-	t1: float
-	tc: float
-	auc: float
-
-
-def _decode_sliding_window_curve_1d(
-	*,
-	x: np.ndarray,
-	y: np.ndarray,
-	t_sec: np.ndarray,
-	win_len_bins: int,
-	step_bins: int,
-	agg: str,
-	n_splits: int,
-	seed: int,
-	lda_reg: float,
-	valid_mask: np.ndarray,
-) -> list[WindowCurvePoint]:
-	"""Compute AUC(tc) for a fixed-length sliding window over a 1D channel."""
-	x = np.asarray(x, dtype=float)
-	y = np.asarray(y, dtype=int).ravel()
-	t = np.asarray(t_sec, dtype=float).ravel()
-	if x.ndim != 2:
-		raise ValueError("x must be (n_trials,T)")
-	n_trials, T = (int(x.shape[0]), int(x.shape[1]))
-	if int(y.size) != int(n_trials):
-		raise ValueError("x/y size mismatch")
-	if int(t.size) != int(T):
-		t = np.arange(T, dtype=float)
-	mask = np.asarray(valid_mask, dtype=bool).ravel()
-	if int(mask.size) != int(T):
-		mask = np.ones((int(T),), dtype=bool)
-	idx_valid = np.flatnonzero(mask)
-	if int(idx_valid.size) < 3:
-		idx_valid = np.arange(T, dtype=int)
-	start = int(idx_valid[0])
-	stop = int(idx_valid[-1])
-
-	win = int(max(3, int(win_len_bins)))
-	step = int(max(1, int(step_bins)))
-	if win > T:
-		win = int(T)
-	# Ensure windows remain inside [start, stop].
-	max_i0 = int(max(start, stop - win + 1))
-
-	try:
-		folds = _stratified_kfold_indices(y, int(n_splits), np.random.default_rng(int(seed)))
-	except Exception:
-		return []
-
-	out: list[WindowCurvePoint] = []
-	for i0 in range(int(start), int(max_i0) + 1, int(step)):
-		i1 = int(i0 + win)
-		if i1 > int(T):
-			break
-		# Aggregate feature.
-		if str(agg).lower() == "max":
-			feat = np.nanmax(x[:, i0:i1], axis=1)
-		else:
-			feat = np.nanmean(x[:, i0:i1], axis=1)
-		Xf = np.asarray(feat, dtype=float)[:, None]
-		auc_folds: list[float] = []
-		for tr, te in folds:
-			try:
-				w, b = _fit_lda_binary(Xf[tr], y[tr], reg=float(lda_reg), prior="equal")
-				score = (Xf[te] @ w) + float(b)
-				auc_folds.append(float(auc_roc(y[te], score)))
-			except Exception:
-				auc_folds.append(float("nan"))
-		auc = float(np.nanmean(np.asarray(auc_folds, dtype=float)))
-		t0 = float(t[int(i0)])
-		t1 = float(t[int(i1 - 1)])
-		tc = float(t[int(i0 + (win - 1) // 2)])
-		out.append(WindowCurvePoint(t0=t0, t1=t1, tc=tc, auc=float(auc)))
-	return out
-
-
-def _write_window_curve_csv(path: Path, curve: list[WindowCurvePoint]) -> None:
-	path = Path(path)
-	path.parent.mkdir(parents=True, exist_ok=True)
-	with open(path, "w", newline="", encoding="utf-8") as f:
-		w = csv.writer(f)
-		w.writerow(["t0", "t1", "tc", "auc"])
-		for pt in curve:
-			w.writerow([f"{float(pt.t0):.6g}", f"{float(pt.t1):.6g}", f"{float(pt.tc):.6g}", f"{float(pt.auc):.6g}"])
-
-
 def _guided_properties_from_model_info(model_info: dict[str, object] | None) -> list[str]:
 	if not model_info:
 		return []
@@ -1757,25 +1607,7 @@ def _plot_property_mean_curve(*, t_sec: np.ndarray, x: np.ndarray, y: np.ndarray
 	print("saved:", out_path)
 
 
-def _plot_window_curve(*, curve: list[WindowCurvePoint], out_path: Path, title: str) -> None:
-	out_path = Path(out_path)
-	out_path.parent.mkdir(parents=True, exist_ok=True)
-	fig, ax = plt.subplots(figsize=(7.2, 4.4), constrained_layout=True)
-	if curve:
-		tc = np.asarray([pt.tc for pt in curve], dtype=float)
-		auc = np.asarray([pt.auc for pt in curve], dtype=float)
-		ax.plot(tc, auc, "-o", ms=3.0, lw=1.5, c="k")
-		ax.set_ylim(0.0, 1.0)
-		ax.set_xlabel("window center time (s)")
-		ax.set_ylabel("AUC")
-		ax.grid(True, alpha=0.25)
-		ax.set_title(str(title))
-	else:
-		ax.set_title(str(title) + " (no curve)")
-		ax.set_axis_off()
-	fig.savefig(out_path, dpi=220)
-	plt.close(fig)
-	print("saved:", out_path)
+
 
 
 if __name__ == "__main__":
