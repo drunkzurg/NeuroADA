@@ -739,6 +739,14 @@ def export_guided_outputs(*, out_dir: Path, subject: SubjectSpec, cfg: GuidedRun
 			title=f"Final mean±SEM | {p} | {out_stem}",
 		)
 
+	# 2d) Final model: ARD dim scales vs latent mean scale (MIT example style).
+	_plot_dim_scale_vs_latent_mean_scale(
+		lat_mu=np.asarray(fit.lat_mu, dtype=float),
+		dim_scales=np.asarray(model_info.get("dim_scales", []), dtype=float),
+		out_path=final_dir / f"{out_stem}__log_sd_vs_latent_mean_scale.png",
+		title=f"Final log(s_d) vs latent mean scale | {out_stem}",
+	)
+
 
 # ============================================================
 # Orchestration
@@ -1602,6 +1610,40 @@ def _plot_property_mean_curve(*, t_sec: np.ndarray, x: np.ndarray, y: np.ndarray
 	ax.set_ylabel("channel value")
 	ax.grid(True, alpha=0.25)
 	ax.legend(frameon=False, loc="best")
+	fig.savefig(out_path, dpi=220)
+	plt.close(fig)
+	print("saved:", out_path)
+
+
+def _plot_dim_scale_vs_latent_mean_scale(*, lat_mu: np.ndarray, dim_scales: np.ndarray, out_path: Path, title: str) -> None:
+	"""Plot log(ARD scale) vs latent mean scale for the final model.
+
+	This mirrors the MIT bGPFA example notebook's diagnostic scatter, but uses the
+	posterior mean latents (lat_mu) that we already export.
+	"""
+	out_path = Path(out_path)
+	out_path.parent.mkdir(parents=True, exist_ok=True)
+	X = np.asarray(lat_mu, dtype=float)
+	if X.ndim != 3:
+		raise ValueError("lat_mu must be (n_trials,T,d_fit)")
+	# RMS magnitude of the posterior mean per dimension.
+	nus = np.sqrt(np.nanmean(X**2, axis=(0, 1)))
+	sd = np.asarray(dim_scales, dtype=float).ravel()
+	if int(sd.size) != int(nus.size):
+		# Best-effort fallback: plot nus vs index if scales are missing.
+		sd = np.full((int(nus.size),), np.nan, dtype=float)
+	log_sd = np.log(np.maximum(sd, 1e-12))
+
+	fig, ax = plt.subplots(figsize=(6.2, 4.6), constrained_layout=True)
+	if int(nus.size) > 0:
+		ax.scatter(log_sd, nus, c="k", marker="x", s=80, linewidths=1.8)
+		ax.set_xlabel(r"$\\log\, s_d$")
+		ax.set_ylabel("latent mean scale (RMS)")
+		ax.set_title(str(title))
+		ax.grid(True, alpha=0.25)
+	else:
+		ax.set_title(str(title) + " (no dims)")
+		ax.set_axis_off()
 	fig.savefig(out_path, dpi=220)
 	plt.close(fig)
 	print("saved:", out_path)
