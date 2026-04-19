@@ -83,7 +83,7 @@ CSV_N_META_COLS: int = 5
 @dataclass(frozen=True)
 class BgpfaConfig:
 	# These mirror the project defaults used in bgpfaRangeTrial.py
-	d_fit: int = 5
+	d_fit: int = 10
 	ell0_bins: float = 4.0
 	rho: float = 2.0
 	max_steps: int = 20000
