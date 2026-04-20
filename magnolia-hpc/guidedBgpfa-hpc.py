@@ -1658,7 +1658,7 @@ def _plot_dim_scale_vs_latent_mean_scale(*, lat_mu: np.ndarray, dim_scales: np.n
 	fig, ax = plt.subplots(figsize=(6.2, 4.6), constrained_layout=True)
 	if int(nus.size) > 0:
 		ax.scatter(log_sd, nus, c="k", marker="x", s=80, linewidths=1.8)
-		ax.set_xlabel(r"$\\log\, s_d$")
+		ax.set_xlabel("log s_d")
 		ax.set_ylabel("latent mean scale (RMS)")
 		ax.set_title(str(title))
 		ax.grid(True, alpha=0.25)

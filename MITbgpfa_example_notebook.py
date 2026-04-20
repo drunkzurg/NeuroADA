@@ -158,7 +158,7 @@ dim_scales = np.log(dim_scales) #take the log of the prior scales
 nus = np.sqrt(np.mean(mod.lat_dist.nu.detach().cpu().numpy()**2, axis = (0, -1))) #magnitude of the variational mean
 plt.figure()
 plt.scatter(dim_scales, nus, c = 'k', marker = 'x', s = 80) #top right corner are informative, lower left discarded
-plt.xlabel(r'$\log \, s_d$')
+plt.xlabel('log s_d')
 plt.ylabel('latent mean scale', labelpad = 5)
 plt.show()
 

@@ -551,7 +551,7 @@ def fit_bgpfa_and_plots(
 
 	fig1, ax1 = plt.subplots(figsize=(6, 5), constrained_layout=True)
 	ax1.scatter(dim_scales, nus, c="#111111", marker="x", s=80)
-	ax1.set_xlabel(r"$\log\, s_d$")
+	ax1.set_xlabel("log s_d")
 	ax1.set_ylabel("latent mean scale")
 	ax1.spines["top"].set_visible(False)
 	ax1.spines["right"].set_visible(False)
