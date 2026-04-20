@@ -637,6 +637,27 @@ def fit_bgpfa_guided(
 		"dim_scales": dim_scales.astype(float),
 	}
 
+	# Per-dimension variance metrics for post-hoc normalization.
+	# NOTE: This is a trace-of-covariance heuristic computed from the posterior mean
+	# latents and the learned linear observation model (not a unique variance
+	# decomposition when dims are correlated).
+	try:
+		obs_scale = float(np.asarray(mod.obs.scale.detach().cpu().numpy()).reshape(-1)[0])
+		q_mu = mod.obs.q_mu.detach().cpu().numpy().astype(float)
+		neuron_scale = mod.obs.neuron_scale.detach().cpu().numpy().reshape(-1).astype(float)
+		ve = _compute_dim_variance_explained_trace(
+			Y_trials=np.asarray(Y_trials, dtype=float),
+			lat_mu=np.asarray(lat_mu_best, dtype=float),
+			obs_scale=float(obs_scale),
+			dim_scales=np.asarray(dim_scales, dtype=float),
+			q_mu=np.asarray(q_mu, dtype=float),
+			neuron_scale=np.asarray(neuron_scale, dtype=float),
+			sigma_cells=np.asarray(sigma_cells, dtype=float) if sigma_cells is not None else None,
+		)
+		model_info.update(ve)
+	except Exception as e:
+		model_info["dim_var_explained_error"] = f"{type(e).__name__}: {e}"
+
 	# Save history into model_info for export.
 	model_info["guided_history_eval_idx"] = np.asarray(eval_idx_hist, dtype=int)
 	model_info["guided_history_steps"] = np.asarray(steps_hist, dtype=int)
@@ -1647,6 +1668,104 @@ def _plot_dim_scale_vs_latent_mean_scale(*, lat_mu: np.ndarray, dim_scales: np.n
 	fig.savefig(out_path, dpi=220)
 	plt.close(fig)
 	print("saved:", out_path)
+
+
+def _compute_dim_variance_explained_trace(
+	*,
+	Y_trials: np.ndarray,
+	lat_mu: np.ndarray,
+	obs_scale: float,
+	dim_scales: np.ndarray,
+	q_mu: np.ndarray,
+	neuron_scale: np.ndarray,
+	sigma_cells: np.ndarray | None,
+) -> dict[str, object]:
+	"""Compute simple per-dimension variance metrics in data space.
+
+	We flatten (trial,time) into observations and treat the learned model as a
+	linear factorization of the centered data.
+
+	Returned "variance explained" is a *trace-of-covariance heuristic* per dim:
+		trace(Cov(mu_d)) / trace(Cov(Y_centered))
+	where mu_d is the predicted mean contribution from latent dim d alone.
+
+	Notes
+	-----
+	- This is computed from posterior mean latents only (no uncertainty).
+	- If latent dims are correlated, variance is not uniquely attributable; this
+	  reports the marginal per-dimension contribution (ignores cross-cov terms).
+	"""
+	Y = np.asarray(Y_trials, dtype=float)
+	X = np.asarray(lat_mu, dtype=float)
+	if Y.ndim != 3:
+		raise ValueError("Y_trials must be (n_trials,n_cells,T)")
+	if X.ndim != 3:
+		raise ValueError("lat_mu must be (n_trials,T,d_fit)")
+	n_trials, n_cells, T = (int(Y.shape[0]), int(Y.shape[1]), int(Y.shape[2]))
+	if int(X.shape[0]) != int(n_trials) or int(X.shape[1]) != int(T):
+		raise ValueError("Y_trials and lat_mu trial/time axes must match")
+	d_fit = int(X.shape[2])
+
+	# Center the observed data per neuron and compute trace(Cov(Y)).
+	Y_flat = np.transpose(Y, (1, 0, 2)).reshape(int(n_cells), int(n_trials * T))
+	Y_flat = np.asarray(Y_flat, dtype=float)
+	Yc = Y_flat - np.nanmean(Y_flat, axis=1, keepdims=True)
+	var_y_per_neuron = np.nanvar(Yc, axis=1, ddof=0)
+	y_var_trace = float(np.nansum(var_y_per_neuron))
+
+	# Effective loading matrix for the mean: W = (neuron_scale*q_mu_mean) * (obs_scale*dim_scales).
+	q = np.asarray(q_mu, dtype=float)
+	if q.ndim != 3:
+		raise ValueError("q_mu must be (n_samples_or_1, n_cells, d_fit)")
+	q_mean = np.nanmean(q, axis=0)  # (n_cells, d_fit)
+	if int(q_mean.shape[0]) != int(n_cells):
+		raise ValueError("q_mu n_cells does not match Y_trials")
+	if int(q_mean.shape[1]) != int(d_fit):
+		raise ValueError("q_mu d_fit does not match lat_mu")
+
+	ns = np.asarray(neuron_scale, dtype=float).reshape(-1)
+	if int(ns.size) != int(n_cells):
+		raise ValueError("neuron_scale length does not match Y_trials n_cells")
+	q_eff = ns[:, None] * q_mean  # (n_cells, d_fit)
+
+	sd = np.asarray(dim_scales, dtype=float).reshape(-1)
+	if int(sd.size) != int(d_fit):
+		raise ValueError("dim_scales length does not match lat_mu d_fit")
+	s = float(obs_scale)
+	W = q_eff * (s * sd[None, :])  # (n_cells, d_fit)
+
+	# Unit-step effect size in neural space for each dim (trace contribution if Var(x_d)=1).
+	unit_effect_sq = np.nansum(np.square(W), axis=0)  # (d_fit,)
+	unit_effect_l2 = np.sqrt(np.maximum(unit_effect_sq, 0.0))
+
+	# Latent variance across the dataset (trial,time).
+	X_flat = X.reshape(int(n_trials * T), int(d_fit))
+	Xc = X_flat - np.nanmean(X_flat, axis=0, keepdims=True)
+	lat_var = np.nanvar(Xc, axis=0, ddof=0)
+
+	# Trace variance of each dim's predicted mean contribution.
+	mu_var_trace = lat_var * unit_effect_sq
+	mu_var_trace_ratio_y = mu_var_trace / y_var_trace if (np.isfinite(y_var_trace) and y_var_trace > 0) else np.full_like(mu_var_trace, np.nan)
+
+	out: dict[str, object] = {
+		"y_var_trace": float(y_var_trace),
+		"dim_lat_var": np.asarray(lat_var, dtype=float),
+		"dim_unit_neural_effect_l2": np.asarray(unit_effect_l2, dtype=float),
+		"dim_unit_neural_effect_sq": np.asarray(unit_effect_sq, dtype=float),
+		"dim_mu_var_trace": np.asarray(mu_var_trace, dtype=float),
+		"dim_var_explained_trace_ratio_y": np.asarray(mu_var_trace_ratio_y, dtype=float),
+	}
+
+	# Optional: noise-normalized unit effect (Mahalanobis w.r.t. diagonal noise).
+	if sigma_cells is not None:
+		sig = np.asarray(sigma_cells, dtype=float).reshape(-1)
+		if int(sig.size) == int(n_cells):
+			inv_var = 1.0 / np.maximum(np.square(sig), 1e-12)
+			unit_effect_sq_noise = np.nansum(np.square(W) * inv_var[:, None], axis=0)
+			out["dim_unit_effect_sq_noise_norm"] = np.asarray(unit_effect_sq_noise, dtype=float)
+			out["dim_unit_effect_l2_noise_norm"] = np.sqrt(np.maximum(np.asarray(unit_effect_sq_noise, dtype=float), 0.0))
+			out["noise_var_trace"] = float(np.nansum(np.square(sig)))
+	return out
 
 
 
