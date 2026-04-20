@@ -1,0 +1,87 @@
+{
+  "bgpfa": {
+    "ard": true,
+    "d_fit": 12,
+    "ell0_bins": 4.0,
+    "learn_sigma": true,
+    "lrate": 0.03,
+    "max_steps": 20000,
+    "n_mc": 50,
+    "print_every": 100,
+    "rho": 2.0,
+    "sigma_agg": "rms",
+    "sigma_scale": 1.0
+  },
+  "fit": {
+    "checkpoint_export_path": "/ddnlus/bpaudel2/Research/NeuroADA/magnolia-hpc/runs-seen/47810/checkpoints/unified_con_trials51-150_plus_bgpfa_ckpt_export.pt",
+    "model_info": {
+      "T": 91,
+      "ard": true,
+      "checkpoint_export_path": "/ddnlus/bpaudel2/Research/NeuroADA/magnolia-hpc/runs-seen/47810/checkpoints/unified_con_trials51-150_plus_bgpfa_ckpt_export.pt",
+      "d_fit": 12,
+      "d_fit_requested": 12,
+      "device": "cuda",
+      "ell0_bins": 4.0,
+      "learn_sigma": true,
+      "lrate": 0.03,
+      "max_steps": 20000,
+      "n_cells": 120,
+      "n_mc": 50,
+      "n_trials": 50,
+      "rho": 2.0
+    }
+  },
+  "out_stem": "unified_con_trials51-150_plus_bgpfa",
+  "selection": {
+    "ds_trial_type": "plus",
+    "tmax_sec": 3.5,
+    "tmin_sec": -1.0,
+    "trial_max": 150,
+    "trial_min": 51
+  },
+  "sigma_scope": "per-neuron",
+  "subjects": [
+    {
+      "csv_path": "/ddnlus/bpaudel2/Research/NeuroADA/magnolia-hpc/PFC_con_6.csv",
+      "group": "con",
+      "rat_id": 1,
+      "subject_id": "PFC_con_6_rat1"
+    },
+    {
+      "csv_path": "/ddnlus/bpaudel2/Research/NeuroADA/magnolia-hpc/PFC_con_6.csv",
+      "group": "con",
+      "rat_id": 10,
+      "subject_id": "PFC_con_6_rat10"
+    },
+    {
+      "csv_path": "/ddnlus/bpaudel2/Research/NeuroADA/magnolia-hpc/PFC_con_6.csv",
+      "group": "con",
+      "rat_id": 11,
+      "subject_id": "PFC_con_6_rat11"
+    },
+    {
+      "csv_path": "/ddnlus/bpaudel2/Research/NeuroADA/magnolia-hpc/PFC_con_6.csv",
+      "group": "con",
+      "rat_id": 15,
+      "subject_id": "PFC_con_6_rat15"
+    },
+    {
+      "csv_path": "/ddnlus/bpaudel2/Research/NeuroADA/magnolia-hpc/PFC_con_6.csv",
+      "group": "con",
+      "rat_id": 16,
+      "subject_id": "PFC_con_6_rat16"
+    },
+    {
+      "csv_path": "/ddnlus/bpaudel2/Research/NeuroADA/magnolia-hpc/PFC_con_6.csv",
+      "group": "con",
+      "rat_id": 3,
+      "subject_id": "PFC_con_6_rat3"
+    },
+    {
+      "csv_path": "/ddnlus/bpaudel2/Research/NeuroADA/magnolia-hpc/PFC_con_6.csv",
+      "group": "con",
+      "rat_id": 5,
+      "subject_id": "PFC_con_6_rat5"
+    }
+  ]
+}
